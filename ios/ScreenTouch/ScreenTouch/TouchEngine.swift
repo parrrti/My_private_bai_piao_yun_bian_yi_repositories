@@ -962,7 +962,16 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         for key in allKeys {
             let prev = tracked[key]
             let cand = candMap[key]
-            let ema = cand.map { c in prev.map { $0.ema * 0.5 + c.world * 0.5 } ?? c.world } ?? prev?.ema ?? .zero
+            let ema: simd_float3
+            if let c = cand {
+                if let p = prev {
+                    ema = p.ema * 0.5 + c.world * 0.5
+                } else {
+                    ema = c.world
+                }
+            } else {
+                ema = prev?.ema ?? simd_float3(0, 0, 0)
+            }
             let lastDown = prev?.lastDown ?? false
             var rawDown = false
             if let c = cand {
