@@ -77,11 +77,15 @@ class WinTouchInjector:
             pass
         self.width = int(width)
         self.height = int(height)
-        self.user32 = ctypes.windll.user32
+        self.user32 = ctypes.WinDLL("user32", use_last_error=True)
         self.active: dict[int, tuple[int, int]] = {}
         self.down_seen: set[int] = set()
+        self.user32.InitializeTouchInjection.argtypes = [wintypes.UINT, wintypes.DWORD]
+        self.user32.InitializeTouchInjection.restype = wintypes.BOOL
+        self.user32.InjectTouchInput.argtypes = [wintypes.UINT, ctypes.POINTER(POINTER_TOUCH_INFO)]
+        self.user32.InjectTouchInput.restype = wintypes.BOOL
         if not self.user32.InitializeTouchInjection(10, 3):  # TOUCH_FEEDBACK_NONE
-            raise OSError("InitializeTouchInjection 失败（可能已用满？）")
+            raise OSError(f"InitializeTouchInjection 失败 code={ctypes.get_last_error()}")
 
     def _make(self, pid: int, x: int, y: int, flags: int):
         ti = POINTER_TOUCH_INFO()
@@ -125,7 +129,12 @@ class WinTouchInjector:
         self.down_seen &= seen
         if batch:
             arr = (POINTER_TOUCH_INFO * len(batch))(*batch)
-            self.user32.InjectTouchInput(len(batch), arr)
+            ok = self.user32.InjectTouchInput(len(batch), arr)
+            if not ok:
+                err = ctypes.get_last_error()
+                if err != getattr(self, "_last_err", None):
+                    self._last_err = err
+                    print(f"[InjectTouchInput 失败 code={err}]", flush=True)
 
     def release_all(self):
         batch = [self._make(fid + 1, x, y, self.FLAG_UP) for fid, (x, y) in self.active.items()]
@@ -136,22 +145,66 @@ class WinTouchInjector:
             self.user32.InjectTouchInput(len(batch), arr)
 
 
+if sys.platform == "win32":
+    class _MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", wintypes.LONG),
+            ("dy", wintypes.LONG),
+            ("mouseData", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ctypes.c_void_p),
+        ]
+
+    class _INPUTUNION(ctypes.Union):
+        _fields_ = [("mi", _MOUSEINPUT)]
+
+    class _INPUT(ctypes.Structure):
+        _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+
 class WinMouseInjector:
-    """退路：注入失败时用鼠标模拟（SetCursorPos + mouse_event）。"""
+    """Windows 绝对鼠标注入（SendInput），兼容性最好（所有桌面程序/游戏都认）。"""
+
+    MOUSEEVENTF_MOVE = 0x0001
+    MOUSEEVENTF_ABSOLUTE = 0x8000
+    MOUSEEVENTF_LEFTDOWN = 0x0002
+    MOUSEEVENTF_LEFTUP = 0x0004
 
     def __init__(self, width, height, name="ScreenTouch Mouse"):
-        self.width = width
-        self.height = height
-        self.user32 = ctypes.windll.user32
+        self.width = max(1, int(width))
+        self.height = max(1, int(height))
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            pass
+        self.user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self.user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+        self.user32.SendInput.restype = wintypes.UINT
         self.active: dict[int, tuple[int, int]] = {}
         self.down_seen: set[int] = set()
         self.dragging = False
+        self.last_pos = (-1, -1)
 
-    def _down(self):
-        self.user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+    def _send(self, flags, dx=0, dy=0):
+        inp = _INPUT()
+        inp.type = 0  # INPUT_MOUSE
+        inp.u.mi.dx = dx
+        inp.u.mi.dy = dy
+        inp.u.mi.mouseData = 0
+        inp.u.mi.dwFlags = flags
+        inp.u.mi.time = 0
+        inp.u.mi.dwExtraInfo = None
+        n = self.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+        if n != 1:
+            err = ctypes.get_last_error()
+            if err:
+                print(f"[SendInput 失败 code={err}]", flush=True)
 
-    def _up(self):
-        self.user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+    def _abs(self, x, y):
+        ax = int(round(x * 65535 / (self.width - 1))) if self.width > 1 else 0
+        ay = int(round(y * 65535 / (self.height - 1))) if self.height > 1 else 0
+        self._send(self.MOUSEEVENTF_MOVE | self.MOUSEEVENTF_ABSOLUTE, ax, ay)
 
     def apply(self, fingers: list[dict]):
         seen = set()
@@ -170,24 +223,26 @@ class WinMouseInjector:
                 self.down_seen.add(fid)
         if first is not None:
             fid, x, y = first
-            self.user32.SetCursorPos(x, y)
+            if (x, y) != self.last_pos:
+                self._abs(x, y)
+                self.last_pos = (x, y)
             if not self.dragging:
                 self.dragging = True
-                self._down()
+                self._send(self.MOUSEEVENTF_LEFTDOWN)
         for fid in list(self.active):
             if fid not in seen:
                 self.active.pop(fid, None)
                 self.down_seen.discard(fid)
         if not self.active and self.dragging:
             self.dragging = False
-            self._up()
+            self._send(self.MOUSEEVENTF_LEFTUP)
 
     def release_all(self):
         self.active.clear()
         self.down_seen.clear()
         if self.dragging:
             self.dragging = False
-            self._up()
+            self._send(self.MOUSEEVENTF_LEFTUP)
 
 
 class TouchInjector:
@@ -334,7 +389,8 @@ def main():
     ap.add_argument("--width", type=int, default=None)
     ap.add_argument("--height", type=int, default=None)
     ap.add_argument("--no-pause", action="store_true", help="出错退出时不暂停")
-    ap.add_argument("--mouse", action="store_true", help="Windows: 用鼠标模拟代替原生触摸注入")
+    ap.add_argument("--mouse", action="store_true", help="兼容旧参数（现在默认就是鼠标注入）")
+    ap.add_argument("--touch", action="store_true", help="Windows: 改用 InjectTouchInput 原生触摸注入（默认 SendInput 鼠标）")
     ap.add_argument("--port", type=int, default=5055)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--verbose", action="store_true")
@@ -352,18 +408,16 @@ def main():
     print_banner(args.port, args.width, args.height)
 
     if sys.platform == "win32":
-        if args.mouse:
-            inj = WinMouseInjector(args.width, args.height)
-            print("模式: 鼠标模拟（--mouse）")
-        else:
+        if args.touch:
             try:
                 inj = WinTouchInjector(args.width, args.height)
-                print("触摸注入已就绪: Windows 原生触摸 (InjectTouchInput)")
-                print("  注: 这是进程内注入的虚拟触屏，不会出现在设备管理器 / 设置里的触摸设备列表，这是正常现象")
-                print("  手指碰到屏幕后，鼠标位置就是落点；若系统里仍有某些窗口不响应，可用 --mouse 换鼠标模拟")
+                print("模式: Windows 原生触摸注入 (InjectTouchInput，--touch)")
             except Exception as exc:
-                print("原生触摸注入初始化失败:", exc, "-> 自动改用鼠标模拟")
+                print("原生触摸注入初始化失败:", exc, "-> 改用 SendInput 绝对鼠标")
                 inj = WinMouseInjector(args.width, args.height)
+        else:
+            inj = WinMouseInjector(args.width, args.height)
+            print("模式: SendInput 绝对鼠标注入（默认，兼容所有程序；想试原生触摸加 --touch）")
     else:
         inj = TouchInjector(args.width, args.height)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
