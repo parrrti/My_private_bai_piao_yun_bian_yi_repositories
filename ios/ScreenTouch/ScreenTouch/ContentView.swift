@@ -33,6 +33,18 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
 
+                // 调位置模式：点画面任意位置选中最近的角
+                if engine.adjustMode {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0, coordinateSpace: .named("screen"))
+                                .onEnded { v in
+                                    engine.selectNearestCorner(v.location)
+                                }
+                        )
+                }
+
                 // 屏幕四角微调手柄
                 if engine.adjustMode && engine.cornerViews.count == 4 {
                     ForEach(0..<4, id: \.self) { i in
@@ -44,8 +56,11 @@ struct ContentView: View {
                             .position(engine.cornerViews[i])
                             .onTapGesture { engine.selectCorner(i) }
                             .gesture(
-                                DragGesture(coordinateSpace: .named("screen"))
-                                    .onChanged { v in engine.dragCorner(i, to: v.location) }
+                                DragGesture(minimumDistance: 1, coordinateSpace: .named("screen"))
+                                    .onChanged { v in
+                                        engine.selectCorner(i)
+                                        engine.dragCorner(i, to: v.location)
+                                    }
                             )
                     }
                 }
@@ -118,6 +133,15 @@ struct ContentView: View {
                     }
 
                     Spacer()
+
+                    if engine.adjustMode && engine.selectedCorner == nil && engine.calibrated {
+                        Text("点画面选中一个角（红圈），再拖拉或点下方 ± 偏移")
+                            .font(.caption2)
+                            .padding(6)
+                            .background(.black.opacity(0.65))
+                            .foregroundStyle(.yellow)
+                            .clipShape(Capsule())
+                    }
 
                     // 选中角的 XYZ 偏移微调
                     if engine.adjustMode, let sel = engine.selectedCorner, sel < engine.nudgeOffsets.count {

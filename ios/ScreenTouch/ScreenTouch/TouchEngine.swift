@@ -118,7 +118,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
                 DispatchQueue.main.async {
                     self.connected = true
                     self.lastAckTime = Date()
-                    self.linkInfo = String(format: "已连接 %@:%d - 延迟 %.0f ms", self.host, self.port, rtt)
+                    self.linkInfo = String(format: "已连接 %@:%d - 延迟 %.1f ms", self.host, self.port, rtt)
                 }
             }
         }
@@ -398,7 +398,10 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     // MARK: - 位置微调（拖动四角，重新锁定）
 
     func toggleAdjustMode() {
-        guard calibrated else { return }
+        guard calibrated else {
+            status = "请先点「标定屏幕」点完四角，再调位置"
+            return
+        }
         adjustMode.toggle()
         if adjustMode {
             adjustBase = cornerWorld
@@ -410,12 +413,26 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             status = "屏幕位置已更新"
         }
         refreshCornerViews()
+        refreshCornerViews()
     }
 
     func selectCorner(_ index: Int) {
         guard adjustMode, cornerWorld.count == 4 else { return }
-        selectedCorner = index
-        status = "已选中角 \(index + 1)，用下方 ± 按毫米微调 X/Y/Z"
+        if selectedCorner != index {
+            selectedCorner = index
+            status = "已选中角 \(index + 1)，用下方 ± 按毫米微调 X/Y/Z"
+        }
+    }
+
+    func selectNearestCorner(_ point: CGPoint) {
+        guard adjustMode, cornerViews.count == 4 else { return }
+        var best = 0
+        var bestD = CGFloat.greatestFiniteMagnitude
+        for (i, p) in cornerViews.enumerated() {
+            let d = hypot(p.x - point.x, p.y - point.y)
+            if d < bestD { bestD = d; best = i }
+        }
+        selectCorner(best)
     }
 
     func nudgeSelectedCorner(axis: Int, deltaMeters: Float) {
@@ -731,9 +748,10 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         frameCount += 1
         let now = Date()
         if now.timeIntervalSince(lastFpsTime) >= 1.0 {
-            fps = Double(frameCount) / now.timeIntervalSince(lastFpsTime)
+            let f = Double(frameCount) / now.timeIntervalSince(lastFpsTime)
             frameCount = 0
             lastFpsTime = now
+            DispatchQueue.main.async { self.fps = f }
         }
         if calibrated { refreshCornerViews() }
         let depth: ARDepthData?
@@ -766,9 +784,11 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             return
         }
         guard let results = request.results, !results.isEmpty else {
+            let dbgFix = self.debugInfo
             DispatchQueue.main.async {
                 self.tracked.removeAll()
                 self.candidateViews = []
+                if dbgFix != "未检测到手" { self.debugInfo = "未检测到手" }
                 self.emit(fingers: [])
             }
             return
