@@ -1,5 +1,14 @@
 import SwiftUI
 import simd
+import UIKit
+
+/// 异形屏（灵动岛/刘海）上下安全区
+func notchTop() -> CGFloat {
+    (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap { $0.windows }.first?.safeAreaInsets.top) ?? 0
+}
+func notchBottom() -> CGFloat {
+    (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap { $0.windows }.first?.safeAreaInsets.bottom) ?? 0
+}
 
 struct ContentView: View {
     @StateObject private var engine = TouchEngine()
@@ -219,8 +228,11 @@ struct ContentView: View {
                         Button("设置") { showSettings.toggle() }
                             .buttonStyle(.bordered)
                     }
-                    .padding(.bottom, 24)
+                    .padding(.bottom, 12)
                 }
+                .padding(.top, notchTop() + 6)
+                .padding(.bottom, notchBottom())
+                .ignoresSafeArea(.keyboard)
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .coordinateSpace(name: "screen")

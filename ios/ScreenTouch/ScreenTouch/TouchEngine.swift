@@ -119,6 +119,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         var sy: Float
         var pendingRaw: Bool?    // 原始状态变化等待确认
         var pendingSince: TimeInterval = 0
+        var lastSeen: TimeInterval = 0
     }
     private var tracked: [String: Tracked] = [:]
     private var nextId = 0
@@ -921,20 +922,11 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         } catch {
             return
         }
-        guard let results = request.results, !results.isEmpty else {
-            let dbgFix = self.debugInfo
-            DispatchQueue.main.async {
-                self.tracked.removeAll()
-                self.candidateViews = []
-                if dbgFix != "未检测到手" { self.debugInfo = "未检测到手" }
-                self.emit(fingers: [])
-            }
-            return
-        }
-
+        let results = request.results ?? []
         let size = viewSize
         let tips: [VNHumanHandPoseObservation.JointName] = [.indexTip, .middleTip, .ringTip, .littleTip, .thumbTip]
-        var candidates: [(key: String, world: simd_float3)] = []
+        struct Cand { var world: simd_float3; var dist: Float }
+        var candMap: [String: Cand] = [:]
         var debugPts: [CGPoint] = []
         var minDist: Float = .greatestFiniteMagnitude
         for (hi, obs) in results.enumerated() {
@@ -946,13 +938,13 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
                 let nx = 1 - vy
                 let ny = 1 - vx
                 guard let w = worldPoint(frame: frame, depth: depth, imageNormX: nx, imageNormY: ny) else { continue }
-                candidates.append((key: "\(hi):\(ti)", world: w))
                 let dd = abs(simd_dot(w - planeOrigin, planeN))
                 if dd < minDist { minDist = dd }
+                candMap["\(hi):\(ti)"] = Cand(world: w, dist: dd)
                 if let vp = projectToView(w, frame: frame, viewSize: size) { debugPts.append(vp) }
             }
         }
-        let dbg = candidates.isEmpty ? "未检测到手" : String(format: "指尖距平面 %.1f cm（阈值 %.1f cm）", minDist * 100, enterDebug())
+        let dbg = candMap.isEmpty ? "未检测到手" : String(format: "指尖距平面 %.1f cm（阈值 %.1f cm）", minDist * 100, enterDebug())
         DispatchQueue.main.async {
             self.candidateViews = debugPts
             self.debugInfo = dbg
@@ -960,21 +952,29 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
 
         let enter = touchEnter, exit = touchExit
         let maxF = maxFingers
+        let nowTs = frame.timestamp
+        let flipXNow = flipX, flipYNow = flipY
+        let uu = simd_dot(planeU, planeU), vv = simd_dot(planeV, planeV)
 
         var touches: [(key: String, world: simd_float3, x: Float, y: Float)] = []
         var newTracked: [String: Tracked] = [:]
-        for c in candidates {
-            let rel = c.world - planeOrigin
-            let dist = abs(simd_dot(rel, planeN))
-            let prev = tracked[c.key]
-            let ema = prev.map { $0.ema * 0.5 + c.world * 0.5 } ?? c.world
+        let allKeys = Set(tracked.keys).union(candMap.keys)
+        for key in allKeys {
+            let prev = tracked[key]
+            let cand = candMap[key]
+            let ema = cand.map { c in prev.map { $0.ema * 0.5 + c.world * 0.5 } ?? c.world } ?? prev?.ema ?? .zero
             let lastDown = prev?.lastDown ?? false
-            let rawDown = lastDown ? dist < exit : dist < enter
-            // 50ms 去抖：原始状态要稳定保持 50ms 才真正生效，避免快速抬手/放手抖动
+            var rawDown = false
+            if let c = cand {
+                let dist = abs(simd_dot(c.world - planeOrigin, planeN))
+                rawDown = lastDown ? dist < exit : dist < enter
+            } else {
+                rawDown = false   // 本帧没检测到这只手/指尖 → 只有持续 50ms 才真正抬起
+            }
+            // 50ms 去抖：原始状态稳定保持 50ms 才生效
             var effDown = lastDown
             var pendRaw = prev?.pendingRaw
             var pendSince = prev?.pendingSince ?? 0
-            let nowTs = frame.timestamp
             if rawDown == lastDown {
                 pendRaw = nil
             } else if pendRaw != rawDown {
@@ -984,21 +984,25 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
                 effDown = rawDown
                 pendRaw = nil
             }
-            if effDown {
-                let uu = simd_dot(planeU, planeU), vv = simd_dot(planeV, planeV)
+            var sx = prev?.sx ?? 0
+            var sy = prev?.sy ?? 0
+            if let c = cand, effDown {
                 let a = min(max(simd_dot(ema - planeOrigin, planeU) / uu, 0), 1)
                 let b = min(max(simd_dot(ema - planeOrigin, planeV) / vv, 0), 1)
-                var sx = prev.map { $0.sx * 0.4 + a * 0.6 } ?? a
-                var sy = prev.map { $0.sy * 0.4 + b * 0.6 } ?? b
-                if flipX { sx = 1 - sx }
-                if flipY { sy = 1 - sy }
-                newTracked[c.key] = Tracked(ema: ema, lastDown: true, sx: sx, sy: sy,
-                                            pendingRaw: pendRaw, pendingSince: pendSince)
-                touches.append((c.key, ema, sx, sy))
-            } else {
-                newTracked[c.key] = Tracked(ema: ema, lastDown: false,
-                                            sx: prev?.sx ?? 0, sy: prev?.sy ?? 0,
-                                            pendingRaw: pendRaw, pendingSince: pendSince)
+                sx = (prev?.sx ?? a) * 0.4 + a * 0.6
+                sy = (prev?.sy ?? b) * 0.4 + b * 0.6
+            }
+            var fx = sx, fy = sy
+            if flipXNow { fx = 1 - fx }
+            if flipYNow { fy = 1 - fy }
+            if effDown {
+                touches.append((key, ema, fx, fy))
+            }
+            // 清理超过 0.6s 没再出现且已抬起的轨迹
+            let seen = (cand != nil) ? nowTs : (prev?.lastSeen ?? nowTs)
+            if effDown || (cand != nil) || (nowTs - seen < 0.6) {
+                newTracked[key] = Tracked(ema: ema, lastDown: effDown, sx: sx, sy: sy,
+                                          pendingRaw: pendRaw, pendingSince: pendSince, lastSeen: seen)
             }
         }
         tracked = newTracked
