@@ -462,8 +462,86 @@ def print_banner(port, width, height):
     print(line, flush=True)
 
 
-def show_pattern():
-    """全屏黑底 + 四角 10%/90% 处白色方块，手机端「自动定位」用。Esc 退出。"""
+def _show_pattern_win32():
+    """Windows 原生 Win32 全屏黑底 + 四个白块（不依赖 tkinter）。Esc 退出。"""
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+
+    WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
+
+    class WNDCLASSW(ctypes.Structure):
+        _fields_ = [
+            ("style", ctypes.c_uint),
+            ("lpfnWndProc", WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", ctypes.c_void_p),
+            ("hIcon", ctypes.c_void_p),
+            ("hCursor", ctypes.c_void_p),
+            ("hbrBackground", ctypes.c_void_p),
+            ("lpszMenuName", ctypes.c_wchar_p),
+            ("lpszClassName", ctypes.c_wchar_p),
+        ]
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    class PAINTSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("hdc", ctypes.c_void_p),
+            ("fErase", wintypes.BOOL),
+            ("rcPaint", RECT),
+            ("fRestore", wintypes.BOOL),
+            ("fIncUpdate", wintypes.BOOL),
+            ("rgbReserved", ctypes.c_byte * 32),
+        ]
+
+    W, H = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+
+    def wndproc(hwnd, msg, wparam, lparam):
+        if msg == 0x000F:  # WM_PAINT
+            ps = PAINTSTRUCT()
+            hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+            brush = gdi32.CreateSolidBrush(0x00FFFFFF)
+            m = int(min(W, H) * 0.06)
+            for fx, fy in ((0.1, 0.1), (0.9, 0.1), (0.1, 0.9), (0.9, 0.9)):
+                cx, cy = int(W * fx), int(H * fy)
+                r = RECT(cx - m // 2, cy - m // 2, cx + m // 2, cy + m // 2)
+                user32.FillRect(hdc, ctypes.byref(r), brush)
+            gdi32.DeleteObject(brush)
+            user32.EndPaint(hwnd, ctypes.byref(ps))
+            return 0
+        if msg == 0x0100 and wparam == 0x1B:  # WM_KEYDOWN + VK_ESCAPE
+            user32.DestroyWindow(hwnd)
+            return 0
+        if msg == 0x0002:  # WM_DESTROY
+            user32.PostQuitMessage(0)
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    proc = WNDPROC(wndproc)
+    hinst = ctypes.windll.kernel32.GetModuleHandleW(None)
+    cls = WNDCLASSW()
+    cls.style = 0x0001 | 0x0002
+    cls.lpfnWndProc = proc
+    cls.hInstance = hinst
+    cls.hbrBackground = gdi32.CreateSolidBrush(0x00000000)
+    cls.lpszClassName = "ScreenTouchPattern"
+    user32.RegisterClassW(ctypes.byref(cls))
+    hwnd = user32.CreateWindowExW(0x8, "ScreenTouchPattern", "ScreenTouch Pattern",
+                                  0x80000000 | 0x10000000, 0, 0, W, H, None, None, hinst, None)
+    user32.ShowWindow(hwnd, 5)
+    user32.SetForegroundWindow(hwnd)
+    print("标定图案已全屏显示：手机点「自动定位」后按 Esc 退出图案", flush=True)
+
+    msg = wintypes.MSG()
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        user32.TranslateMessage(ctypes.byref(msg))
+        user32.DispatchMessageW(ctypes.byref(msg))
+
+
+def _show_pattern_tk():
+    """Linux 全屏黑底 + 四角 10%/90% 处白色方块（tkinter）。Esc 退出。"""
     import tkinter as tk
     root = tk.Tk()
     root.attributes("-fullscreen", True)
@@ -485,6 +563,13 @@ def show_pattern():
     root.bind("<Escape>", lambda e: root.destroy())
     print("标定图案已全屏显示：手机点「自动定位」后按 Esc 退出图案", flush=True)
     root.mainloop()
+
+
+def show_pattern():
+    if sys.platform == "win32":
+        _show_pattern_win32()
+    else:
+        _show_pattern_tk()
 
 
 def serve_loop(args, inj, sock):
