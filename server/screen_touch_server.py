@@ -13,9 +13,124 @@ import socket
 import sys
 import time
 
-from evdev import AbsInfo, ecodes as e, UInput
+import sys
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+else:
+    from evdev import AbsInfo, ecodes as e, UInput
 
 MAX_FINGERS = 10
+
+
+class WinTouchInjector:
+    """Windows 原生触摸注入（InjectTouchInput），系统看到的是真触屏。"""
+
+    PT_TOUCH = 0x00000002
+    TOUCH_MASK = 0x1 | 0x2 | 0x4  # contactarea | orientation | pressure
+    FLAG_INRANGE = 0x2
+    FLAG_INCONTACT = 0x4
+    FLAG_DOWN = 0x10000
+    FLAG_UPDATE = 0x20000
+    FLAG_UP = 0x40000
+    FLAG_PRIMARY = 0x2000
+
+    class POINTER_INFO(ctypes.Structure):
+        _fields_ = [
+            ("pointerType", wintypes.DWORD),
+            ("pointerId", wintypes.DWORD),
+            ("frameId", wintypes.DWORD),
+            ("pointerFlags", wintypes.DWORD),
+            ("sourceDevice", wintypes.HANDLE),
+            ("hwndTarget", wintypes.HWND),
+            ("ptPixelLocation", wintypes.POINT),
+            ("ptHimetricLocation", wintypes.POINT),
+            ("ptPixelLocationRaw", wintypes.POINT),
+            ("ptHimetricLocationRaw", wintypes.POINT),
+            ("dwTime", wintypes.DWORD),
+            ("historyCount", wintypes.DWORD),
+            ("InputData", wintypes.DWORD),
+            ("dwKeyStates", wintypes.DWORD),
+            ("PerformanceCount", ctypes.c_ulonglong),
+            ("ButtonChangeType", ctypes.c_int),
+        ]
+
+    class POINTER_TOUCH_INFO(ctypes.Structure):
+        _fields_ = [
+            ("pointerInfo", POINTER_INFO),
+            ("touchFlags", wintypes.UINT),
+            ("touchMask", wintypes.UINT),
+            ("rcContact", wintypes.RECT),
+            ("rcContactRaw", wintypes.RECT),
+            ("orientation", wintypes.UINT),
+            ("pressure", wintypes.UINT),
+        ]
+
+    def __init__(self, width, height, name="ScreenTouch"):
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            pass
+        self.width = int(width)
+        self.height = int(height)
+        self.user32 = ctypes.windll.user32
+        self.active: dict[int, tuple[int, int]] = {}
+        self.down_seen: set[int] = set()
+        if not self.user32.InitializeTouchInjection(10, 3):  # TOUCH_FEEDBACK_NONE
+            raise OSError("InitializeTouchInjection 失败（可能已用满？）")
+
+    def _make(self, pid: int, x: int, y: int, flags: int):
+        ti = self.POINTER_TOUCH_INFO()
+        ti.pointerInfo.pointerType = self.PT_TOUCH
+        ti.pointerInfo.pointerId = pid
+        ti.pointerInfo.pointerFlags = flags
+        ti.pointerInfo.ptPixelLocation = wintypes.POINT(x, y)
+        ti.touchFlags = 0
+        ti.touchMask = self.TOUCH_MASK
+        ti.rcContact = wintypes.RECT(max(0, x - 4), max(0, y - 4), min(self.width, x + 4), min(self.height, y + 4))
+        ti.rcContactRaw = ti.rcContact
+        ti.orientation = 90
+        ti.pressure = 0x8000
+        return ti
+
+    def apply(self, fingers: list[dict]):
+        batch = []
+        new_active: dict[int, tuple[int, int]] = {}
+        seen = set()
+        for f in fingers:
+            fid = int(f.get("id", 0))
+            if not f.get("down", True):
+                continue
+            seen.add(fid)
+            x = max(0, min(self.width - 1, int(round(float(f["x"]) * (self.width - 1)))))
+            y = max(0, min(self.height - 1, int(round(float(f["y"]) * (self.height - 1)))))
+            pid = fid + 1
+            flags = self.FLAG_INRANGE | self.FLAG_INCONTACT | self.FLAG_UPDATE
+            if fid not in self.down_seen:
+                flags |= self.FLAG_DOWN
+                if not self.down_seen:
+                    flags |= self.FLAG_PRIMARY
+                self.down_seen.add(fid)
+            batch.append(self._make(pid, x, y, flags))
+            new_active[fid] = (x, y)
+        # 抬起
+        for fid, (x, y) in self.active.items():
+            if fid not in seen:
+                batch.append(self._make(fid + 1, x, y, self.FLAG_UP))
+        self.active = new_active
+        self.down_seen &= seen
+        if batch:
+            arr = (self.POINTER_TOUCH_INFO * len(batch))(*batch)
+            self.user32.InjectTouchInput(len(batch), arr)
+
+    def release_all(self):
+        batch = [self._make(fid + 1, x, y, self.FLAG_UP) for fid, (x, y) in self.active.items()]
+        self.active.clear()
+        self.down_seen.clear()
+        if batch:
+            arr = (self.POINTER_TOUCH_INFO * len(batch))(*batch)
+            self.user32.InjectTouchInput(len(batch), arr)
 
 
 class TouchInjector:
@@ -125,7 +240,10 @@ def main():
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
 
-    inj = TouchInjector(args.width, args.height)
+    if sys.platform == "win32":
+        inj = WinTouchInjector(args.width, args.height)
+    else:
+        inj = TouchInjector(args.width, args.height)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((args.host, args.port))
