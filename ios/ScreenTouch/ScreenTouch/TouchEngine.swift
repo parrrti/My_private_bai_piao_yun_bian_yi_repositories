@@ -114,7 +114,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
                 DispatchQueue.main.async {
                     self.connected = true
                     self.lastAckTime = Date()
-                    self.linkInfo = String(format: "已连接 %@:%d \u2022 延迟 %.0f ms", self.host, self.port, rtt)
+                    self.linkInfo = String(format: "已连接 %@:%d - 延迟 %.0f ms", self.host, self.port, rtt)
                 }
             }
         }
