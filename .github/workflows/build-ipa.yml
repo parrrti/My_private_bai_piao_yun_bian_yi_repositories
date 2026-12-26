@@ -2,7 +2,7 @@ name: Build unsigned IPA
 
 on:
   push:
-    branches: [main, master, screentouch]
+    branches: [screentouch]
   workflow_dispatch:
 
 jobs:
