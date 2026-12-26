@@ -29,7 +29,7 @@ struct ARViewContainer: UIViewRepresentable {
 
         @objc func handleTap(_ g: UITapGestureRecognizer) {
             guard let v = view else { return }
-            engine.addCalibrationTap(viewPoint: g.location(in: v), viewSize: v.bounds.size)
+            engine.addCalibrationTap(viewPoint: g.location(in: v))
         }
     }
 }
