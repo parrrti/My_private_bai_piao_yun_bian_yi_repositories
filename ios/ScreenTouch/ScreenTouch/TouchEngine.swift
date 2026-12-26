@@ -29,6 +29,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     @Published var candidateViews: [CGPoint] = []
     @Published var debugInfo: String = ""
     @Published var cornerViews: [CGPoint] = []
+    @Published var selectedCorner: Int? = nil
+    @Published var nudgeOffsets: [simd_float3] = Array(repeating: .zero, count: 4)
     @Published var fps: Double = 0
     @Published var depthImage: UIImage?
     @Published var nativeZoom: CGFloat = 1.0 {
@@ -64,6 +66,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
 
     // 标定平面
     private var cornerWorld: [simd_float3] = []
+    private var adjustBase: [simd_float3] = []
     private var planeOrigin: simd_float3 = .zero
     private var planeU: simd_float3 = .zero
     private var planeV: simd_float3 = .zero
@@ -397,8 +400,47 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     func toggleAdjustMode() {
         guard calibrated else { return }
         adjustMode.toggle()
+        if adjustMode {
+            adjustBase = cornerWorld
+            nudgeOffsets = Array(repeating: .zero, count: 4)
+            selectedCorner = nil
+            status = "拖动四角，或点一个角再用下方 ± 调 XYZ 偏移"
+        } else {
+            selectedCorner = nil
+            status = "屏幕位置已更新"
+        }
         refreshCornerViews()
-        status = adjustMode ? "拖动四个角可微调屏幕位置，调好再点「完成调整」" : "屏幕位置已更新"
+    }
+
+    func selectCorner(_ index: Int) {
+        guard adjustMode, cornerWorld.count == 4 else { return }
+        selectedCorner = index
+        status = "已选中角 \(index + 1)，用下方 ± 按毫米微调 X/Y/Z"
+    }
+
+    func nudgeSelectedCorner(axis: Int, deltaMeters: Float) {
+        guard calibrated, adjustMode, let i = selectedCorner, adjustBase.count == 4 else { return }
+        var off = nudgeOffsets[i]
+        switch axis {
+        case 0: off.x += deltaMeters
+        case 1: off.y += deltaMeters
+        default: off.z += deltaMeters
+        }
+        nudgeOffsets[i] = off
+        cornerWorld[i] = adjustBase[i] + off
+        rebuildPlane()
+        addPlanePreview()
+        refreshCornerViews()
+    }
+
+    func resetSelectedCorner() {
+        guard let i = selectedCorner, adjustBase.count == 4 else { return }
+        nudgeOffsets[i] = .zero
+        cornerWorld[i] = adjustBase[i]
+        rebuildPlane()
+        addPlanePreview()
+        refreshCornerViews()
+        status = "角 \(i + 1) 已复原"
     }
 
     func autoRectifyNow() {
@@ -416,6 +458,10 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         let size = arView?.bounds.size ?? viewSize
         guard let p = rayPlanePoint(frame: frame, viewPoint: viewPoint, viewSize: size) else { return }
         cornerWorld[index] = p
+        if adjustBase.count == 4 {
+            adjustBase[index] = p
+            nudgeOffsets[index] = .zero
+        }
         let oldN = planeN
         // 用新角点重新拟合平面（保持其它角）
         rebuildPlaneForDrag(fallbackNormal: oldN)

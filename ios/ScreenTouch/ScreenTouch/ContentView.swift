@@ -1,4 +1,5 @@
 import SwiftUI
+import simd
 
 struct ContentView: View {
     @StateObject private var engine = TouchEngine()
@@ -36,11 +37,12 @@ struct ContentView: View {
                 if engine.adjustMode && engine.cornerViews.count == 4 {
                     ForEach(0..<4, id: \.self) { i in
                         Circle()
-                            .fill(Color.orange.opacity(0.85))
+                            .fill(engine.selectedCorner == i ? Color.red.opacity(0.9) : Color.orange.opacity(0.85))
                             .frame(width: 44, height: 44)
                             .overlay(Text("\(i + 1)").foregroundStyle(.white).font(.caption.bold()))
                             .overlay(Circle().stroke(Color.white, lineWidth: 2))
                             .position(engine.cornerViews[i])
+                            .onTapGesture { engine.selectCorner(i) }
                             .gesture(
                                 DragGesture(coordinateSpace: .named("screen"))
                                     .onChanged { v in engine.dragCorner(i, to: v.location) }
@@ -117,6 +119,32 @@ struct ContentView: View {
 
                     Spacer()
 
+                    // 选中角的 XYZ 偏移微调
+                    if engine.adjustMode, let sel = engine.selectedCorner, sel < engine.nudgeOffsets.count {
+                        VStack(spacing: 4) {
+                            Text("角 \(sel + 1) 偏移微调").font(.caption2).foregroundStyle(.white)
+                            ForEach(0..<3, id: \.self) { axis in
+                                HStack(spacing: 6) {
+                                    Text(["X", "Y", "Z"][axis]).font(.caption.bold()).foregroundStyle(.white).frame(width: 16)
+                                    Text(String(format: "%+.0f mm", valueMM(engine.nudgeOffsets[sel], axis)))
+                                        .font(.caption.monospacedDigit()).foregroundStyle(.yellow).frame(width: 60)
+                                    Button("-10") { engine.nudgeSelectedCorner(axis: axis, deltaMeters: -0.01) }
+                                    Button("-1") { engine.nudgeSelectedCorner(axis: axis, deltaMeters: -0.001) }
+                                    Button("+1") { engine.nudgeSelectedCorner(axis: axis, deltaMeters: 0.001) }
+                                    Button("+10") { engine.nudgeSelectedCorner(axis: axis, deltaMeters: 0.01) }
+                                }
+                                .font(.caption)
+                                .buttonStyle(.bordered)
+                            }
+                            Button("复原此角") { engine.resetSelectedCorner() }
+                                .font(.caption2)
+                                .buttonStyle(.bordered)
+                        }
+                        .padding(8)
+                        .background(.black.opacity(0.65))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
                     // 原生相机缩放
                     HStack(spacing: 8) {
                         Text(String(format: "x%.1f", engine.nativeZoom))
@@ -186,6 +214,14 @@ struct ContentView: View {
             UIApplication.shared.isIdleTimerDisabled = true
             engine.start()
         }
+    }
+}
+
+func valueMM(_ v: simd_float3, _ axis: Int) -> Float {
+    switch axis {
+    case 0: return v.x * 1000
+    case 1: return v.y * 1000
+    default: return v.z * 1000
     }
 }
 
