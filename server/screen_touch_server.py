@@ -135,6 +135,60 @@ class WinTouchInjector:
             self.user32.InjectTouchInput(len(batch), arr)
 
 
+class WinMouseInjector:
+    """退路：注入失败时用鼠标模拟（SetCursorPos + mouse_event）。"""
+
+    def __init__(self, width, height, name="ScreenTouch Mouse"):
+        self.width = width
+        self.height = height
+        self.user32 = ctypes.windll.user32
+        self.active: dict[int, tuple[int, int]] = {}
+        self.down_seen: set[int] = set()
+        self.dragging = False
+
+    def _down(self):
+        self.user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+
+    def _up(self):
+        self.user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+
+    def apply(self, fingers: list[dict]):
+        seen = set()
+        first = None
+        for f in fingers:
+            fid = int(f.get("id", 0))
+            if not f.get("down", True):
+                continue
+            seen.add(fid)
+            x = max(0, min(self.width - 1, int(round(float(f["x"]) * (self.width - 1)))))
+            y = max(0, min(self.height - 1, int(round(float(f["y"]) * (self.height - 1)))))
+            if first is None:
+                first = (fid, x, y)
+            self.active[fid] = (x, y)
+            if fid not in self.down_seen:
+                self.down_seen.add(fid)
+        if first is not None:
+            fid, x, y = first
+            self.user32.SetCursorPos(x, y)
+            if not self.dragging:
+                self.dragging = True
+                self._down()
+        for fid in list(self.active):
+            if fid not in seen:
+                self.active.pop(fid, None)
+                self.down_seen.discard(fid)
+        if not self.active and self.dragging:
+            self.dragging = False
+            self._up()
+
+    def release_all(self):
+        self.active.clear()
+        self.down_seen.clear()
+        if self.dragging:
+            self.dragging = False
+            self._up()
+
+
 class TouchInjector:
     def __init__(self, width, height, name="ScreenTouch Virtual Touchscreen"):
         self.width = width
@@ -279,6 +333,7 @@ def main():
     ap.add_argument("--width", type=int, default=None)
     ap.add_argument("--height", type=int, default=None)
     ap.add_argument("--no-pause", action="store_true", help="出错退出时不暂停")
+    ap.add_argument("--mouse", action="store_true", help="Windows: 用鼠标模拟代替原生触摸注入")
     ap.add_argument("--port", type=int, default=5055)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--verbose", action="store_true")
@@ -296,7 +351,18 @@ def main():
     print_banner(args.port, args.width, args.height)
 
     if sys.platform == "win32":
-        inj = WinTouchInjector(args.width, args.height)
+        if args.mouse:
+            inj = WinMouseInjector(args.width, args.height)
+            print("模式: 鼠标模拟（--mouse）")
+        else:
+            try:
+                inj = WinTouchInjector(args.width, args.height)
+                print("触摸注入已就绪: Windows 原生触摸 (InjectTouchInput)")
+                print("  注: 这是进程内注入的虚拟触屏，不会出现在设备管理器 / 设置里的触摸设备列表，这是正常现象")
+                print("  手指碰到屏幕后，鼠标位置就是落点；若系统里仍有某些窗口不响应，可用 --mouse 换鼠标模拟")
+            except Exception as exc:
+                print("原生触摸注入初始化失败:", exc, "-> 自动改用鼠标模拟")
+                inj = WinMouseInjector(args.width, args.height)
     else:
         inj = TouchInjector(args.width, args.height)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -306,6 +372,10 @@ def main():
     print(f"listening on udp://{args.host}:{args.port} -> {args.width}x{args.height}", flush=True)
 
     last_frame = time.time()
+    start_time = time.time()
+    last_peer = None
+    last_rx = time.time()
+    told_wait = False
     try:
         while True:
             try:
@@ -314,7 +384,18 @@ def main():
                 # 超过 0.5s 没收到帧，强制抬起防止卡住
                 if inj.active and time.time() - last_frame > 0.5:
                     inj.release_all()
+                if last_peer is None and not told_wait and time.time() - start_time > 10:
+                    told_wait = True
+                    ips = ", ".join(local_ips()) or "?"
+                    print(f"⚠ 还没收到手机数据。手机「设置」里 IP 要填 {ips}，端口 {args.port}，且同一 Wi-Fi；Windows 防火墙要允许 python/ScreenTouchServer.exe 的 UDP 入站。", flush=True)
+                if last_peer is not None and time.time() - last_rx > 10:
+                    print(f"⚠ 超过 10 秒没收到 {last_peer[0]} 的数据了（手机暂停/退出/掉 Wi-Fi？）", flush=True)
+                    last_peer = None
                 continue
+            if last_peer != addr:
+                last_peer = addr
+                print(f"✓ 手机已连上: {addr[0]}:{addr[1]}", flush=True)
+            last_rx = time.time()
             try:
                 msg = json.loads(data.decode("utf-8"))
             except Exception as exc:
