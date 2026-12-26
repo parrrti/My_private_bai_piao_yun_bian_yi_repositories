@@ -58,6 +58,56 @@ if sys.platform == "win32":
         ]
 
 
+class FingerSmoother:
+    """服务端平滑：EMA 低通 + 跳点剔除，防止触摸坐标乱跳。"""
+
+    def __init__(self, alpha=0.35, jump=0.18, max_hold=6):
+        self.alpha = alpha
+        self.jump = jump
+        self.max_hold = max_hold
+        self.state: dict[int, dict] = {}
+
+    def update(self, fingers: list[dict]) -> list[dict]:
+        out = []
+        seen = set()
+        for f in fingers:
+            try:
+                fid = int(f.get("id", 0))
+                x = float(f.get("x", 0)); y = float(f.get("y", 0))
+            except Exception:
+                continue
+            if not f.get("down", True):
+                out.append(f)
+                continue
+            seen.add(fid)
+            st = self.state.get(fid)
+            if st is None:
+                st = {"x": x, "y": y, "reject": 0}
+                self.state[fid] = st
+            else:
+                dx = x - st["x"]; dy = y - st["y"]
+                dist = (dx * dx + dy * dy) ** 0.5
+                if dist > self.jump:
+                    # 突变：拒绝这一帧，保持原位置（最多保持 max_hold 帧，之后强制跟随）
+                    st["reject"] += 1
+                    if st["reject"] < self.max_hold:
+                        out.append({**f, "x": st["x"], "y": st["y"], "down": True})
+                        continue
+                    # 持续跳说明真的移动了，直接跳到新位置
+                    st["x"], st["y"] = x, y
+                    st["reject"] = 0
+                else:
+                    a = self.alpha
+                    st["x"] += (x - st["x"]) * a
+                    st["y"] += (y - st["y"]) * a
+                    st["reject"] = 0
+            out.append({**f, "x": st["x"], "y": st["y"], "down": True})
+        for fid in list(self.state):
+            if fid not in seen:
+                self.state.pop(fid, None)
+        return out
+
+
 class WinTouchInjector:
     """Windows 原生触摸注入（InjectTouchInput），系统看到的是真触屏。"""
 
@@ -438,6 +488,7 @@ def show_pattern():
 
 
 def serve_loop(args, inj, sock):
+    smoother = FingerSmoother(alpha=max(0.05, min(1.0, args.smooth_alpha))) if not args.no_smooth else None
     last_frame = time.time()
     start_time = time.time()
     last_peer = None
@@ -469,6 +520,8 @@ def serve_loop(args, inj, sock):
                 print("bad packet:", exc, flush=True)
                 continue
             fingers = msg.get("fingers", [])
+            if smoother is not None:
+                fingers = smoother.update(fingers)
             if args.verbose:
                 print(time.strftime("%H:%M:%S"), addr[0], fingers, flush=True)
             inj.apply(fingers)
