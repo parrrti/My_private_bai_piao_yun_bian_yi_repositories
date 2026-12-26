@@ -39,13 +39,25 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     @Published var maxFingers: Int = 2 {
         didSet { UserDefaults.standard.set(maxFingers, forKey: "maxFingers") }
     }
-    @Published var touchEnter: Float = 0.015
-    @Published var touchExit: Float = 0.035
-    @Published var sendEnabled: Bool = true
-    @Published var useFrontCamera: Bool = false {
-        didSet { if useFrontCamera != oldValue { restartSession() } }
+    @Published var touchEnter: Float = 0.015 {
+        didSet { if !initializing { UserDefaults.standard.set(touchEnter, forKey: "touchEnter") } }
     }
-    @Published var highPrecision: Bool = true
+    @Published var touchExit: Float = 0.035 {
+        didSet { if !initializing { UserDefaults.standard.set(touchExit, forKey: "touchExit") } }
+    }
+    @Published var sendEnabled: Bool = true {
+        didSet { if !initializing { UserDefaults.standard.set(sendEnabled, forKey: "sendEnabled") } }
+    }
+    @Published var useFrontCamera: Bool = false {
+        didSet {
+            if !initializing { UserDefaults.standard.set(useFrontCamera, forKey: "useFrontCamera") }
+            if !initializing && useFrontCamera != oldValue { restartSession() }
+        }
+    }
+    @Published var highPrecision: Bool = true {
+        didSet { if !initializing { UserDefaults.standard.set(highPrecision, forKey: "highPrecision") } }
+    }
+    private var initializing = true
     @Published var connected: Bool = false
     @Published var linkInfo: String = "未连接电脑（检查同一 Wi-Fi、IP、防火墙）"
     private var currentFront = false
@@ -104,6 +116,13 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         camZoom = z > 0 ? CGFloat(z) : 1.0
         lastAppliedZoom = camZoom
         nativeZoom = camZoom
+        // 恢复全部设置
+        if d.object(forKey: "touchEnter") != nil { touchEnter = Float(d.double(forKey: "touchEnter")) }
+        if d.object(forKey: "touchExit") != nil { touchExit = Float(d.double(forKey: "touchExit")) }
+        if d.object(forKey: "sendEnabled") != nil { sendEnabled = d.bool(forKey: "sendEnabled") }
+        if d.object(forKey: "highPrecision") != nil { highPrecision = d.bool(forKey: "highPrecision") }
+        if d.object(forKey: "useFrontCamera") != nil { useFrontCamera = d.bool(forKey: "useFrontCamera") }
+        if d.object(forKey: "maxFingers") != nil { maxFingers = d.integer(forKey: "maxFingers") }
         for _ in 0..<10 {
             let s = makeDot(radius: 0.008, color: UIColor.cyan)
             s.isHidden = true
@@ -122,6 +141,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
                 }
             }
         }
+        initializing = false
     }
 
     func setHost(_ h: String) { host = h }
