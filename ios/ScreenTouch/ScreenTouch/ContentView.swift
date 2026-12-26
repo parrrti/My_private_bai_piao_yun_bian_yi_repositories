@@ -5,6 +5,7 @@ struct ContentView: View {
     @StateObject private var engine = TouchEngine()
     @State private var showSettings = false
     @State private var showDepth = true
+    @State private var showCornerPicker = false
     @State private var pinchBase: CGFloat = 1.0
 
     var body: some View {
@@ -14,12 +15,12 @@ struct ContentView: View {
                     .ignoresSafeArea()
                     .allowsHitTesting(!engine.adjustMode)
 
-                // 调位置：拖动画面 = 移动已选中的角（点手柄选中）
+                // 调位置：选中角后，在画面上点击/拖动 = 移动该角
                 if engine.adjustMode && engine.selectedCorner != nil {
                     Color.clear
                         .contentShape(Rectangle())
                         .gesture(
-                            DragGesture(minimumDistance: 1, coordinateSpace: .named("screen"))
+                            DragGesture(minimumDistance: 0, coordinateSpace: .named("screen"))
                                 .onChanged { v in
                                     if let sel = engine.selectedCorner {
                                         engine.dragCorner(sel, to: v.location)
@@ -56,9 +57,8 @@ struct ContentView: View {
                             .frame(width: 56, height: 56)
                             .overlay(Text("\(i + 1)").foregroundStyle(.white).font(.headline.bold()))
                             .overlay(Circle().stroke(Color.white, lineWidth: 2))
-                            .contentShape(Circle())
                             .position(engine.cornerViews[i])
-                            .onTapGesture { engine.selectCorner(i) }
+                            .allowsHitTesting(false)
                     }
                 }
 
@@ -140,7 +140,7 @@ struct ContentView: View {
                     Spacer()
 
                     if engine.adjustMode && engine.selectedCorner == nil && engine.calibrated {
-                        Text("先点橙色手柄选中（变红），再拖画面移动，或用下方 ± 偏移")
+                        Text("点下方「选择」选角，再在画面上点/拖定位，或用下方 ± 偏移")
                             .font(.caption2)
                             .padding(6)
                             .background(.black.opacity(0.65))
@@ -203,8 +203,8 @@ struct ContentView: View {
                             .buttonStyle(.bordered)
                         }
                         if engine.adjustMode {
-                            Button("矫正矩形") { engine.autoRectifyNow() }
-                                .buttonStyle(.bordered)
+                            Button("选择") { showCornerPicker = true }
+                                .buttonStyle(.borderedProminent)
                         }
                         if engine.calibProgress > 0 && !engine.calibrated {
                             Button("取消") { engine.cancelCalibration() }
@@ -224,6 +224,13 @@ struct ContentView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .coordinateSpace(name: "screen")
+            .confirmationDialog("选择要调整的角", isPresented: $showCornerPicker, titleVisibility: .visible) {
+                Button("选择角一（左上）") { engine.selectCorner(0) }
+                Button("选择角二（右上）") { engine.selectCorner(1) }
+                Button("选择角三（左下）") { engine.selectCorner(2) }
+                Button("选择角四（右下）") { engine.selectCorner(3) }
+                Button("取消", role: .cancel) {}
+            }
             .simultaneousGesture(
                 MagnificationGesture()
                     .onChanged { v in
