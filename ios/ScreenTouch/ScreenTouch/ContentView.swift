@@ -20,9 +20,15 @@ struct ContentView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                ARViewContainer(engine: engine)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(!engine.adjustMode)
+                Group {
+                    if engine.useFrontCamera {
+                        FrontPreviewView(engine: engine)
+                    } else {
+                        ARViewContainer(engine: engine)
+                    }
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(!engine.adjustMode)
 
                 // 调位置：选中角后，在画面上点击/拖动 = 移动该角
                 if engine.adjustMode && engine.selectedCorner != nil {
@@ -298,9 +304,9 @@ struct SettingsView: View {
                         .keyboardType(.numberPad)
                 }
                 Section("相机") {
-                    Toggle("前置原深感摄像头（短距高精度，需人脸在画面里）", isOn: $engine.useFrontCamera)
+                    Toggle("前置原深感摄像头（CV 模式，短距高精度）", isOn: $engine.useFrontCamera)
                     Toggle("高精度深度（平滑深度图）", isOn: $engine.highPrecision)
-                    Text("后置 = 广角+LiDAR，远距离；前置原深感 = 近距离高精度，但要求拍到人脸。切换后需重新标定。")
+                    Text("后置 = 广角+LiDAR；前置 = 原深感深度 + Vision 手部关键点在相机坐标系里算（不用 ARKit 前置 AR），手机固定后点四角标定，精度可到 1mm。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -338,15 +344,15 @@ struct SettingsView: View {
                     Stepper("最多同时 \(engine.maxFingers) 根手指", value: $engine.maxFingers, in: 1...10)
                     HStack {
                         Text(String(format: "碰到阈值 %.0f mm", engine.touchEnter * 1000))
-                        Slider(value: $engine.touchEnter, in: 0.005...0.12, step: 0.001)
+                        Slider(value: $engine.touchEnter, in: engine.useFrontCamera ? 0.0005...0.01 : 0.005...0.12, step: 0.0005)
                     }
                     HStack {
                         Text(String(format: "离开阈值 %.0f mm", engine.touchExit * 1000))
-                        Slider(value: $engine.touchExit, in: 0.01...0.20, step: 0.001)
+                        Slider(value: $engine.touchExit, in: engine.useFrontCamera ? 0.001...0.02 : 0.01...0.20, step: 0.0005)
                     }
                 }
                 Section {
-                    Text("触摸阈值是手指尖到屏幕平面的距离。屏幕大、站得远就调大一点。")
+                    Text("触摸阈值是手指尖到屏幕平面的距离。后置 LiDAR 用毫米级；前置 CV 原深感支持 0.5~2mm 高精度。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
