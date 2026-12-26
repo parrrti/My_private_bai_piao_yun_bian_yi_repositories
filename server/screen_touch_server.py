@@ -10,7 +10,6 @@ x/y 为相对屏幕左上角的归一化坐标（0..1）。
 import argparse
 import json
 import os
-import shutil
 import socket
 import sys
 import time
@@ -309,20 +308,6 @@ def local_ips():
     return ips
 
 
-def home_disk_warning():
-    """检查用户 home 所在磁盘空间，快满时返回警告字符串。"""
-    try:
-        path = os.path.expanduser("~")
-        du = shutil.disk_usage(path)
-        used_pct = du.used / du.total * 100
-        free_gb = du.free / (1024 ** 3)
-        if used_pct >= 90 or free_gb < 2.0:
-            return f"⚠ 警告：home 快满了！{path} 已用 {used_pct:.0f}%，只剩 {free_gb:.1f} GB，建议清理"
-    except Exception:
-        pass
-    return ""
-
-
 def print_banner(port, width, height):
     ips = local_ips()
     line = "=" * 46
@@ -342,9 +327,6 @@ def print_banner(port, width, height):
     print("  用法: 手机点「标定屏幕」→ 依次点屏幕四角 → 手指碰到屏幕就触发触摸")
     print("  按 Ctrl+C 退出")
     print(line, flush=True)
-    w = home_disk_warning()
-    if w:
-        print(w, flush=True)
 
 
 def main():
@@ -438,12 +420,6 @@ def main():
                 else:
                     print("✓ 手指抬起", flush=True)
             prev_down_count = len(down_now)
-            # 周期检查磁盘
-            if time.time() - last_disk_check > 60:
-                last_disk_check = time.time()
-                w = home_disk_warning()
-                if w:
-                    print(w, flush=True)
             try:
                 sock.sendto(("{\"ack\":%s}" % msg.get("t", 0)).encode(), addr)
             except Exception:
