@@ -980,10 +980,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         if highPrecision, let d = frame.smoothedSceneDepth ?? frame.sceneDepth { return d.depthMap }
         if let d = frame.sceneDepth ?? frame.smoothedSceneDepth { return d.depthMap }
         if let cd = frame.capturedDepthData {
-            if let conv = cd.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32) {
-                return conv.depthDataMap
-            }
-            return cd.depthDataMap
+            let conv = cd.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
+            return conv.depthDataMap
         }
         return nil
     }
