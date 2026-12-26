@@ -33,30 +33,19 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
 
-                // 调位置模式：点画面任意位置选中最近的角
-                if engine.adjustMode {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .gesture(
-                            DragGesture(minimumDistance: 0, coordinateSpace: .named("screen"))
-                                .onEnded { v in
-                                    engine.selectNearestCorner(v.location)
-                                }
-                        )
-                }
-
                 // 屏幕四角微调手柄
                 if engine.adjustMode && engine.cornerViews.count == 4 {
                     ForEach(0..<4, id: \.self) { i in
                         Circle()
                             .fill(engine.selectedCorner == i ? Color.red.opacity(0.9) : Color.orange.opacity(0.85))
-                            .frame(width: 44, height: 44)
-                            .overlay(Text("\(i + 1)").foregroundStyle(.white).font(.caption.bold()))
+                            .frame(width: 56, height: 56)
+                            .overlay(Text("\(i + 1)").foregroundStyle(.white).font(.headline.bold()))
                             .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                            .contentShape(Circle())
                             .position(engine.cornerViews[i])
                             .onTapGesture { engine.selectCorner(i) }
-                            .gesture(
-                                DragGesture(minimumDistance: 1, coordinateSpace: .named("screen"))
+                            .highPriorityGesture(
+                                DragGesture(minimumDistance: 0, coordinateSpace: .named("screen"))
                                     .onChanged { v in
                                         engine.selectCorner(i)
                                         engine.dragCorner(i, to: v.location)
@@ -135,7 +124,7 @@ struct ContentView: View {
                     Spacer()
 
                     if engine.adjustMode && engine.selectedCorner == nil && engine.calibrated {
-                        Text("点画面选中一个角（红圈），再拖拉或点下方 ± 偏移")
+                        Text("点橙色圆角选中（变红），再拖拉或点下方 ± 偏移")
                             .font(.caption2)
                             .padding(6)
                             .background(.black.opacity(0.65))
