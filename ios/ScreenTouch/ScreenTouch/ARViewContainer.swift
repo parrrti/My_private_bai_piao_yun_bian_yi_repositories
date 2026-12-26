@@ -13,6 +13,10 @@ struct ARViewContainer: UIViewRepresentable {
         view.rendersContinuously = true
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         view.addGestureRecognizer(tap)
+        let three = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleThreeFinger(_:)))
+        three.numberOfTouchesRequired = 3
+        three.cancelsTouchesInView = false
+        view.addGestureRecognizer(three)
         context.coordinator.view = view
         engine.attach(view: view)
         return view
@@ -30,6 +34,10 @@ struct ARViewContainer: UIViewRepresentable {
         @objc func handleTap(_ g: UITapGestureRecognizer) {
             guard let v = view else { return }
             engine.addCalibrationTap(viewPoint: g.location(in: v))
+        }
+
+        @objc func handleThreeFinger(_ g: UITapGestureRecognizer) {
+            if g.state == .ended { engine.toggleBlackout() }
         }
     }
 }

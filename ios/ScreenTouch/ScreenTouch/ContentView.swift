@@ -233,6 +233,13 @@ struct ContentView: View {
                 .padding(.top, notchTop() + 6)
                 .padding(.bottom, notchBottom())
                 .ignoresSafeArea(.keyboard)
+                .allowsHitTesting(!engine.blackedOut)
+
+                if engine.blackedOut {
+                    Color.black
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .coordinateSpace(name: "screen")
@@ -292,6 +299,11 @@ struct SettingsView: View {
                     Toggle("前置原深感摄像头（短距高精度，需人脸在画面里）", isOn: $engine.useFrontCamera)
                     Toggle("高精度深度（平滑深度图）", isOn: $engine.highPrecision)
                     Text("后置 = 广角+LiDAR，远距离；前置原深感 = 近距离高精度，但要求拍到人脸。切换后需重新标定。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section("快捷操作") {
+                    Text("三指同时轻点屏幕：全屏纯黑（再点一次恢复）")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

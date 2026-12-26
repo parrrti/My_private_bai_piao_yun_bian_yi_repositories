@@ -80,6 +80,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         didSet { if !initializing { UserDefaults.standard.set(highPrecision, forKey: "highPrecision") } }
     }
     private var initializing = true
+    private var savedBrightness: CGFloat = -1
+    @Published var blackedOut: Bool = false
     @Published var connected: Bool = false
     @Published var linkInfo: String = "未连接电脑（检查同一 Wi-Fi、IP、防火墙）"
     private var currentFront = false
@@ -290,6 +292,17 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     // MARK: - 标定
+
+    /// 三指轻点：全屏纯黑 / 恢复
+    func toggleBlackout() {
+        blackedOut.toggle()
+        if blackedOut {
+            savedBrightness = UIScreen.main.brightness
+            UIScreen.main.brightness = 0.0
+        } else if savedBrightness >= 0 {
+            UIScreen.main.brightness = savedBrightness
+        }
+    }
 
     func beginCalibration() {
         cornerWorld = []
