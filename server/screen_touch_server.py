@@ -325,6 +325,10 @@ def main():
                 print(time.strftime("%H:%M:%S"), addr[0], fingers, flush=True)
             inj.apply(fingers)
             last_frame = time.time()
+            try:
+                sock.sendto(("{\"ack\":%s}" % msg.get("t", 0)).encode(), addr)
+            except Exception:
+                pass
     except KeyboardInterrupt:
         pass
     finally:

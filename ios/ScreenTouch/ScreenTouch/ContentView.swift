@@ -86,6 +86,17 @@ struct ContentView: View {
                     }
                     .padding(.horizontal, 12)
 
+                    // 连接状态
+                    HStack(spacing: 6) {
+                        Circle().fill(engine.connected ? Color.green : Color.red).frame(width: 8, height: 8)
+                        Text(engine.linkInfo)
+                            .font(.caption2)
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 5)
+                    .background(.black.opacity(0.6))
+                    .clipShape(Capsule())
+
                     if engine.calibProgress > 0 && !engine.calibrated {
                         Text("标定 \(engine.calibProgress)/4")
                             .font(.caption)

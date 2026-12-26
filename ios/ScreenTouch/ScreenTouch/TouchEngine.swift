@@ -43,6 +43,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         didSet { if useFrontCamera != oldValue { restartSession() } }
     }
     @Published var highPrecision: Bool = true
+    @Published var connected: Bool = false
+    @Published var linkInfo: String = "未连接电脑（检查同一 Wi-Fi、IP、防火墙）"
     private var currentFront = false
 
     let session = ARSession()
@@ -85,6 +87,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     private let visionQueue = DispatchQueue(label: "screentouch.vision")
     private var processing = false
     private var udp = UDPClient()
+    private var lastAckTime = Date.distantPast
+    private var hbTimer: Timer?
 
     override init() {
         let d = UserDefaults.standard
@@ -100,6 +104,19 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             let s = makeDot(radius: 0.008, color: UIColor.cyan)
             s.isHidden = true
             fingerNodes.append(s)
+        }
+        udp.onReceive = { [weak self] data in
+            guard let self = self else { return }
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let t = obj["ack"] as? Double {
+                let now = Date().timeIntervalSince1970 * 1000
+                let rtt = max(0, now - t)
+                DispatchQueue.main.async {
+                    self.connected = true
+                    self.lastAckTime = Date()
+                    self.linkInfo = String(format: "已连接 %@:%d \u2022 延迟 %.0f ms", self.host, self.port, rtt)
+                }
+            }
         }
     }
 
@@ -141,6 +158,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
 
     func start() {
         session.delegate = self
+        startHeartbeat()
         if useFrontCamera {
             guard ARFaceTrackingConfiguration.isSupported else {
                 status = "这台设备没有原深感（前置）摄像头"
@@ -177,6 +195,29 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         calibrated = false
         clearPlanePreview()
         setNativeZoom(camZoom)
+    }
+
+    private func startHeartbeat() {
+        hbTimer?.invalidate()
+        hbTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            // 心跳：即使没标定也发，用来确认能否连上电脑
+            if self.host.isEmpty { return }
+            if Date().timeIntervalSince(self.lastAckTime) > 2.0 {
+                DispatchQueue.main.async {
+                    if self.connected { self.connected = false }
+                    self.linkInfo = "未连接 \(self.host):\(self.port) — 检查同一 Wi-Fi / IP / Windows 防火墙放行 UDP \(self.port)"
+                }
+            }
+            let payload: [String: Any] = [
+                "t": Int(Date().timeIntervalSince1970 * 1000),
+                "fingers": [],
+                "hb": 1
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: payload) {
+                self.udp.send(data, host: self.host, port: UInt16(self.port))
+            }
+        }
     }
 
     func restartSession() {
@@ -244,7 +285,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
 
     /// 四角自动拟合为矩形（手点不可能点出完美矩形）
     @discardableResult
-    func rectifyRectangle() -> CGFloat {
+    func rectifyRectangle() -> Float {
         guard cornerWorld.count == 4 else { return 0 }
         let p0 = cornerWorld[0], p1 = cornerWorld[1], p2 = cornerWorld[2], p3 = cornerWorld[3]
         let e1 = simd_normalize(p1 - p0)
