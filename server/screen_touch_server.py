@@ -646,6 +646,8 @@ def main():
     ap.add_argument("--port", type=int, default=5055)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--smooth-alpha", type=float, default=0.35, help="坐标平滑系数 0.1~1，越小越平滑(默认 0.35)")
+    ap.add_argument("--no-smooth", action="store_true", help="关闭服务端坐标平滑")
     args = ap.parse_args()
 
     if args.width is None or args.height is None:
