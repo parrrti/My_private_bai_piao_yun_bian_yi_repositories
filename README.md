@@ -34,3 +34,4 @@ Arch 没有 Xcode，用 GitHub Actions（macos-14 机器）编未签名 IPA：
 - `server/screen_touch_server.py` — 电脑端
 - `ios/ScreenTouch/` — iPhone 端（xcodegen 工程）
 - `.github/workflows/build-ipa.yml` — 云构建
+
