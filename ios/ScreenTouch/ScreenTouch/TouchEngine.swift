@@ -293,6 +293,28 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         start()
     }
 
+    func startHeartbeat() {
+        hbTimer?.invalidate()
+        hbTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            if self.host.isEmpty { return }
+            if Date().timeIntervalSince(self.lastAckTime) > 2.0 {
+                DispatchQueue.main.async {
+                    if self.connected { self.connected = false }
+                    self.linkInfo = "未连接 \(self.host):\(self.port) — 检查同一 Wi-Fi / IP / Windows 防火墙放行 UDP \(self.port)"
+                }
+            }
+            let payload: [String: Any] = [
+                "t": Int(Date().timeIntervalSince1970 * 1000),
+                "fingers": [],
+                "hb": 1
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: payload) {
+                self.udp.send(data, host: self.host, port: UInt16(self.port))
+            }
+        }
+    }
+
     // MARK: - 标定
 
     /// 三指轻点：全屏纯黑 / 恢复
