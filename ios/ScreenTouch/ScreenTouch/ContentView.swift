@@ -2,30 +2,31 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var engine = TouchEngine()
-    @State private var hostText: String = ""
-    @State private var portText: String = ""
     @State private var showSettings = false
+    @State private var showDepth = true
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 ARViewContainer(engine: engine)
+                    .scaleEffect(engine.zoom)
+                    .clipped()
                     .ignoresSafeArea()
 
-                // 手指落点反馈
+                // 手指落点反馈（换算到缩放后的显示坐标）
                 ForEach(engine.fingers) { f in
+                    let zx = (CGFloat(f.x) - 0.5) * engine.zoom + 0.5
+                    let zy = (CGFloat(f.y) - 0.5) * engine.zoom + 0.5
                     Circle()
                         .fill(Color.cyan.opacity(0.7))
                         .frame(width: 36, height: 36)
                         .overlay(Circle().stroke(Color.white, lineWidth: 2))
-                        .position(x: CGFloat(f.x) * geo.size.width,
-                                  y: CGFloat(f.y) * geo.size.height)
+                        .position(x: zx * geo.size.width, y: zy * geo.size.height)
                         .allowsHitTesting(false)
                 }
 
-                VStack {
-                    // 顶部状态
-                    HStack {
+                VStack(spacing: 8) {
+                    HStack(alignment: .top) {
                         Text(engine.status)
                             .font(.footnote)
                             .padding(8)
@@ -33,21 +34,72 @@ struct ContentView: View {
                             .foregroundStyle(.white)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                         Spacer()
-                        Text(String(format: "%.0f fps", engine.fps))
-                            .font(.footnote)
-                            .padding(8)
-                            .background(.black.opacity(0.6))
-                            .foregroundStyle(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        VStack(alignment: .trailing, spacing: 6) {
+                            Text(String(format: "%.0f fps", engine.fps))
+                                .font(.footnote)
+                                .padding(6)
+                                .background(.black.opacity(0.6))
+                                .foregroundStyle(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            if showDepth, let d = engine.depthImage {
+                                Image(uiImage: d)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 96, height: 72)
+                                    .clipped()
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.6), lineWidth: 1))
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    .onTapGesture { showDepth = false }
+                            } else {
+                                Text("深度")
+                                    .font(.footnote)
+                                    .padding(4)
+                                    .background(.black.opacity(0.6))
+                                    .foregroundStyle(.white)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .onTapGesture { showDepth = true }
+                            }
+                        }
                     }
                     .padding(.horizontal, 12)
+
+                    if engine.calibProgress > 0 && !engine.calibrated {
+                        Text("标定 \(engine.calibProgress)/4")
+                            .font(.caption)
+                            .padding(6)
+                            .background(.black.opacity(0.6))
+                            .foregroundStyle(.yellow)
+                            .clipShape(Capsule())
+                    }
+
                     Spacer()
+
+                    // 相机缩放
+                    HStack(spacing: 8) {
+                        Text(String(format: "x%.1f", engine.zoom))
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                        Slider(value: $engine.zoom, in: 1.0...3.0, step: 0.1)
+                            .frame(width: 160)
+                        Button("1x") { engine.zoom = 1.0 }
+                            .font(.caption)
+                            .buttonStyle(.bordered)
+                    }
+                    .padding(8)
+                    .background(.black.opacity(0.55))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
                     // 底部控制条
                     HStack(spacing: 12) {
                         Button(engine.calibrated ? "重新标定" : "标定屏幕") {
                             engine.beginCalibration()
                         }
                         .buttonStyle(.borderedProminent)
+
+                        if engine.calibProgress > 0 && !engine.calibrated {
+                            Button("取消") { engine.cancelCalibration() }
+                                .buttonStyle(.bordered)
+                        }
 
                         Button(engine.sendEnabled ? "暂停" : "继续") {
                             engine.sendEnabled.toggle()
@@ -65,8 +117,6 @@ struct ContentView: View {
             SettingsView(engine: engine)
         }
         .onAppear {
-            hostText = engine.currentHost()
-            portText = String(engine.currentPort())
             UIApplication.shared.isIdleTimerDisabled = true
             engine.start()
         }

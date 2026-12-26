@@ -14,6 +14,7 @@ struct ARViewContainer: UIViewRepresentable {
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         view.addGestureRecognizer(tap)
         context.coordinator.view = view
+        engine.attach(view: view)
         return view
     }
 
