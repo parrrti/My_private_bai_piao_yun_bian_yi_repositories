@@ -39,6 +39,9 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     @Published var maxFingers: Int = 2 {
         didSet { UserDefaults.standard.set(maxFingers, forKey: "maxFingers") }
     }
+    @Published var minConfidence: Float = 0.40 {
+        didSet { if !initializing { UserDefaults.standard.set(minConfidence, forKey: "minConfidence") } }
+    }
     @Published var touchEnter: Float = 0.015 {
         didSet {
             if !initializing {
@@ -122,9 +125,13 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         var pendingRaw: Bool?    // 原始状态变化等待确认
         var pendingSince: TimeInterval = 0
         var lastSeen: TimeInterval = 0
+        var downSince: TimeInterval = 0
+        var downPos: simd_float3 = .zero
     }
     private var tracked: [String: Tracked] = [:]
     private var nextId = 0
+    private var lastTapEnd: TimeInterval = 0
+    private var lastTapPos: simd_float3 = .zero
     private var downFingers: [Int: (x: Float, y: Float, world: simd_float3)] = [:]
 
     private var lastFrame: ARFrame?
@@ -161,6 +168,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         if d.object(forKey: "maxFingers") != nil { maxFingers = d.integer(forKey: "maxFingers") }
         if d.object(forKey: "flipX") != nil { flipX = d.bool(forKey: "flipX") }
         if d.object(forKey: "flipY") != nil { flipY = d.bool(forKey: "flipY") }
+        if d.object(forKey: "minConfidence") != nil { minConfidence = Float(d.double(forKey: "minConfidence")) }
+        if !(minConfidence >= 0.15 && minConfidence <= 0.95) { minConfidence = 0.40 }
         if d.object(forKey: "screenW") != nil { screenW = d.integer(forKey: "screenW") }
         if d.object(forKey: "screenH") != nil { screenH = d.integer(forKey: "screenH") }
         if screenW < 100 { screenW = 2880 }
@@ -1021,7 +1030,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         for (hi, obs) in results.enumerated() {
             guard let pts = try? obs.recognizedPoints(.all) else { continue }
             for (ti, tip) in tips.enumerated() {
-                guard let p = pts[tip], p.confidence > 0.3 else { continue }
+                guard let p = pts[tip], Float(p.confidence) > minConfidence else { continue }
                 // Vision 归一化（竖屏，左下原点）→ 相机图像（横屏，左上原点，变焦后）
                 let vx = Float(p.location.x), vy = Float(p.location.y)
                 let nx = 1 - vy
@@ -1073,12 +1082,19 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             var effDown = lastDown
             var pendRaw = prev?.pendingRaw
             var pendSince = prev?.pendingSince ?? 0
+            // 双击优化：距上一次“有效单击”很近（<0.35s 且位置接近）时，按下确认时间缩短到 25ms，保证双击不被去抖拖慢
+            var threshold: TimeInterval = 0.050
+            if rawDown && !lastDown, let c = cand {
+                if nowTs - lastTapEnd < 0.35 && simd_length(c.world - lastTapPos) < 0.06 {
+                    threshold = 0.025
+                }
+            }
             if rawDown == lastDown {
                 pendRaw = nil
             } else if pendRaw != rawDown {
                 pendRaw = rawDown
                 pendSince = nowTs
-            } else if nowTs - pendSince >= 0.050 {
+            } else if nowTs - pendSince >= threshold {
                 effDown = rawDown
                 pendRaw = nil
             }
@@ -1093,6 +1109,21 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             var fx = sx, fy = sy
             if flipXNow { fx = 1 - fx }
             if flipYNow { fy = 1 - fy }
+            // 记录按下起点/判定单击（短按且几乎没移动）
+            var downSince = prev?.downSince ?? 0
+            var downPos = prev?.downPos ?? ema
+            if effDown && !lastDown {
+                downSince = nowTs
+                downPos = ema
+            }
+            if !effDown && lastDown {
+                let duration = nowTs - downSince
+                let moved = simd_length(ema - downPos)
+                if duration < 0.45 && moved < 0.05 {
+                    lastTapEnd = nowTs
+                    lastTapPos = downPos
+                }
+            }
             if effDown {
                 touches.append((key, ema, fx, fy))
             }
@@ -1100,7 +1131,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             let seen = (cand != nil) ? nowTs : (prev?.lastSeen ?? nowTs)
             if effDown || (cand != nil) || (nowTs - seen < 0.6) {
                 newTracked[key] = Tracked(ema: ema, lastDown: effDown, sx: sx, sy: sy,
-                                          pendingRaw: pendRaw, pendingSince: pendSince, lastSeen: seen)
+                                          pendingRaw: pendRaw, pendingSince: pendSince, lastSeen: seen,
+                                          downSince: downSince, downPos: downPos)
             }
         }
         tracked = newTracked

@@ -262,6 +262,8 @@ struct ContentView: View {
             .onAppear { pinchBase = engine.nativeZoom }
         }
         .ignoresSafeArea()
+        .statusBarHidden(engine.blackedOut)
+        .persistentSystemOverlays(engine.blackedOut ? .hidden : .automatic)
         .sheet(isPresented: $showSettings) {
             SettingsView(engine: engine)
         }
@@ -299,6 +301,15 @@ struct SettingsView: View {
                     Toggle("前置原深感摄像头（短距高精度，需人脸在画面里）", isOn: $engine.useFrontCamera)
                     Toggle("高精度深度（平滑深度图）", isOn: $engine.highPrecision)
                     Text("后置 = 广角+LiDAR，远距离；前置原深感 = 近距离高精度，但要求拍到人脸。切换后需重新标定。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section("识别") {
+                    HStack {
+                        Text(String(format: "指尖置信度阈值 %.2f", engine.minConfidence))
+                        Slider(value: $engine.minConfidence, in: 0.15...0.80, step: 0.05)
+                    }
+                    Text("调高更不容易误触，调低更容易识别到手指（默认 0.40）。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
