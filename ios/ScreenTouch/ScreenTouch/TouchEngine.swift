@@ -569,7 +569,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             if score > bestScore { bestScore = score; chosen = o }
         }
         guard let r = chosen else { status = "没自动检测到屏幕"; return }
-        let visPts: [(VNRectangleObservation.Point)] = [r.topLeft, r.topRight, r.bottomLeft, r.bottomRight]
+        let visPts: [CGPoint] = [r.topLeft, r.topRight, r.bottomLeft, r.bottomRight]
         var world: [simd_float3] = []
         for p in visPts {
             let vx = Float(p.x), vy = Float(p.y)
