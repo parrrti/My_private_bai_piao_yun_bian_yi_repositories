@@ -25,6 +25,7 @@ struct ContentView: View {
                                         engine.dragCorner(sel, to: v.location)
                                     }
                                 }
+                                .onEnded { _ in engine.dragEnded() }
                         )
                 }
 
@@ -63,12 +64,20 @@ struct ContentView: View {
 
                 VStack(spacing: 8) {
                     HStack(alignment: .top) {
-                        Text(engine.status)
-                            .font(.footnote)
-                            .padding(8)
-                            .background(.black.opacity(0.6))
-                            .foregroundStyle(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(engine.status)
+                                .font(.footnote)
+                                .padding(8)
+                                .background(.black.opacity(0.6))
+                                .foregroundStyle(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            if engine.calibrated {
+                                Button("自动定位") { engine.autoLocate() }
+                                    .font(.caption)
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                            }
+                        }
                         Spacer()
                         VStack(alignment: .trailing, spacing: 6) {
                             Text(String(format: "%.0f fps", engine.fps))
@@ -264,6 +273,15 @@ struct SettingsView: View {
                     Toggle("前置原深感摄像头（短距高精度，需人脸在画面里）", isOn: $engine.useFrontCamera)
                     Toggle("高精度深度（平滑深度图）", isOn: $engine.highPrecision)
                     Text("后置 = 广角+LiDAR，远距离；前置原深感 = 近距离高精度，但要求拍到人脸。切换后需重新标定。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section("电脑屏幕分辨率（决定矩形比例）") {
+                    TextField("宽", value: $engine.screenW, format: .number)
+                        .keyboardType(.numberPad)
+                    TextField("高", value: $engine.screenH, format: .number)
+                        .keyboardType(.numberPad)
+                    Text(String(format: "比例 %.2f : 1，拟合矩形会保持这个比例等比例缩放", Double(engine.screenW) / Double(max(engine.screenH, 1))))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

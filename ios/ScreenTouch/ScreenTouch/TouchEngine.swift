@@ -70,6 +70,12 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     @Published var flipY: Bool = true {
         didSet { if !initializing { UserDefaults.standard.set(flipY, forKey: "flipY") } }
     }
+    @Published var screenW: Int = 2880 {
+        didSet { if !initializing { UserDefaults.standard.set(screenW, forKey: "screenW") } }
+    }
+    @Published var screenH: Int = 1800 {
+        didSet { if !initializing { UserDefaults.standard.set(screenH, forKey: "screenH") } }
+    }
     @Published var highPrecision: Bool = true {
         didSet { if !initializing { UserDefaults.standard.set(highPrecision, forKey: "highPrecision") } }
     }
@@ -152,6 +158,10 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         if d.object(forKey: "maxFingers") != nil { maxFingers = d.integer(forKey: "maxFingers") }
         if d.object(forKey: "flipX") != nil { flipX = d.bool(forKey: "flipX") }
         if d.object(forKey: "flipY") != nil { flipY = d.bool(forKey: "flipY") }
+        if d.object(forKey: "screenW") != nil { screenW = d.integer(forKey: "screenW") }
+        if d.object(forKey: "screenH") != nil { screenH = d.integer(forKey: "screenH") }
+        if screenW < 100 { screenW = 2880 }
+        if screenH < 100 { screenH = 1800 }
         for _ in 0..<10 {
             let s = makeDot(radius: 0.008, color: UIColor.cyan)
             s.isHidden = true
@@ -351,26 +361,28 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
                             (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4)
         let signs: [(Float, Float)] = [(-1, -1), (1, -1), (-1, 1), (1, 1)]
 
+        // 强制长宽比 = 电脑屏幕比例，只允许等比例缩放
+        let ratio: Float = max(0.1, Float(screenW) / Float(screenH)) // a 是宽，b = a / ratio
         func evaluate(_ theta: Float) -> (Float, Float, Float, Float) { // (err, a, b, theta)
             let ct = cos(theta), st = sin(theta)
-            var xs: [Float] = [], ys: [Float] = []
+            var num: Float = 0
+            var den: Float = 0
             for (i, q) in pts.enumerated() {
                 let dx = q.x - c.x, dy = q.y - c.y
-                // R(-theta)
                 let xr = ct * dx + st * dy
                 let yr = -st * dx + ct * dy
-                xs.append(xr * signs[i].0)
-                ys.append(yr * signs[i].1)
+                let s = signs[i].0, t = signs[i].1
+                num += s * xr + (t * yr) / ratio
+                den += 1 + 1 / (ratio * ratio)
             }
-            let a = xs.reduce(0, +) / 4
-            let b = ys.reduce(0, +) / 4
+            let a = den > 0 ? num / den : 0
+            let b = a / ratio
             guard a > 0.01, b > 0.01 else { return (Float.greatestFiniteMagnitude, 0, 0, theta) }
-            let ct2 = cos(theta), st2 = sin(theta)
             var err: Float = 0
             for (i, q) in pts.enumerated() {
                 let dx = q.x - c.x, dy = q.y - c.y
-                let xr = ct2 * dx + st2 * dy
-                let yr = -st2 * dx + ct2 * dy
+                let xr = ct * dx + st * dy
+                let yr = -st * dx + ct * dy
                 let ex = xr - signs[i].0 * a
                 let ey = yr - signs[i].1 * b
                 err += ex * ex + ey * ey
@@ -507,6 +519,83 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         addPlanePreview()
         refreshCornerViews()
         status = "角 \(i + 1) 已复原"
+    }
+
+    /// 拖动结束：吸附成电脑屏幕比例的矩形
+    func dragEnded() {
+        guard calibrated, adjustMode else { return }
+        let rms = rectifyRectangle()
+        rebuildPlane()
+        addPlanePreview()
+        refreshCornerViews()
+        let lu = simd_length(planeU), lv = simd_length(planeV)
+        status = String(format: "已等比例矫正：%.0f×%.0f cm（误差 %.1f cm）", lu * 100, lv * 100, rms)
+    }
+
+    /// 自动检测画面里的矩形（电脑屏幕）并定位
+    func autoLocate() {
+        guard let frame = lastFrame else { status = "相机还没就绪"; return }
+        let depth: ARDepthData?
+        if highPrecision { depth = frame.smoothedSceneDepth ?? frame.sceneDepth } else { depth = frame.sceneDepth ?? frame.smoothedSceneDepth }
+        guard let depth = depth else { status = "没有深度数据"; return }
+        let request = VNDetectRectanglesRequest()
+        request.maximumObservations = 5
+        request.minimumAspectRatio = 0.3
+        request.maximumAspectRatio = 1.0
+        request.minimumSize = 0.2
+        request.minimumConfidence = 0.3
+        request.quadratureTolerance = 40
+        let handler = VNImageRequestHandler(cvPixelBuffer: frame.capturedImage,
+                                            orientation: currentFront ? .leftMirrored : .right,
+                                            options: [:])
+        do { try handler.perform([request]) } catch {
+            status = "自动定位失败：\(error.localizedDescription)"
+            return
+        }
+        let obs = (request.results ?? []).sorted { a, b in
+            a.boundingBox.width * a.boundingBox.height > b.boundingBox.width * b.boundingBox.height
+        }
+        guard !obs.isEmpty else {
+            status = "没自动检测到屏幕，手动点四角或调位置"
+            return
+        }
+        let target = Float(screenW) / Float(screenH)
+        var chosen: VNRectangleObservation?
+        var bestScore: Float = -1
+        for o in obs {
+            let box = o.boundingBox
+            let asp = Float(box.width / max(box.height, 0.0001))
+            let score = Float(box.width * box.height) * (1.0 - min(1.0, abs(asp - target) / max(target, 0.01)))
+            if score > bestScore { bestScore = score; chosen = o }
+        }
+        guard let r = chosen else { status = "没自动检测到屏幕"; return }
+        let visPts: [(VNRectangleObservation.Point)] = [r.topLeft, r.topRight, r.bottomLeft, r.bottomRight]
+        var world: [simd_float3] = []
+        for p in visPts {
+            let vx = Float(p.x), vy = Float(p.y)
+            let nx = 1 - vy
+            let ny = 1 - vx
+            if let w = worldPoint(frame: frame, depth: depth, imageNormX: nx, imageNormY: ny) {
+                world.append(w)
+            }
+        }
+        guard world.count == 4 else {
+            status = "自动定位：角点深度无效，换下角度再试"
+            return
+        }
+        cornerWorld = world
+        let rms = rectifyRectangle()
+        rebuildPlane()
+        guard planeN != .zero else { status = "自动定位结果无效，请重试"; return }
+        calibrated = true
+        adjustMode = true
+        adjustBase = cornerWorld
+        nudgeOffsets = Array(repeating: .zero, count: 4)
+        selectedCorner = nil
+        addPlanePreview()
+        refreshCornerViews()
+        let lu = simd_length(planeU), lv = simd_length(planeV)
+        status = String(format: "自动定位成功：%.0f×%.0f cm（误差 %.1f cm），可点角微调", lu * 100, lv * 100, rms)
     }
 
     func autoRectifyNow() {
