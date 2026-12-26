@@ -2,17 +2,20 @@ import Foundation
 import ARKit
 import Vision
 import SceneKit
+import AVFoundation
 import CoreVideo
 import UIKit
 import simd
 import Combine
 
-/// 一根手指（屏幕归一化坐标，0..1，左上角为原点）
+/// 一根手指（屏幕归一化坐标 0..1 左上原点 + 在摄像头预览里的位置，用于界面反馈）
 struct TouchFinger: Identifiable, Equatable {
     let id: Int
     var x: Float
     var y: Float
     var down: Bool
+    var vx: CGFloat
+    var vy: CGFloat
 }
 
 final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
@@ -21,11 +24,14 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     @Published var status: String = "点「标定屏幕」，然后依次点屏幕四角"
     @Published var calibProgress: Int = 0
     @Published var calibrated: Bool = false
+    @Published var adjustMode: Bool = false
     @Published var fingers: [TouchFinger] = []
+    @Published var candidateViews: [CGPoint] = []
+    @Published var cornerViews: [CGPoint] = []
     @Published var fps: Double = 0
     @Published var depthImage: UIImage?
-    @Published var zoom: CGFloat = 1.0 {
-        didSet { UserDefaults.standard.set(Double(zoom), forKey: "zoom") }
+    @Published var nativeZoom: CGFloat = 1.0 {
+        didSet { if abs(nativeZoom - lastAppliedZoom) > 0.001 { setNativeZoom(nativeZoom) } }
     }
     @Published var maxFingers: Int = 2 {
         didSet { UserDefaults.standard.set(maxFingers, forKey: "maxFingers") }
@@ -44,6 +50,10 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         didSet { UserDefaults.standard.set(port, forKey: "port") }
     }
 
+    // 相机原生（AVCaptureDevice）数码变焦
+    private var camZoom: CGFloat = 1.0
+    private var lastAppliedZoom: CGFloat = 1.0
+
     // 标定平面
     private var cornerWorld: [simd_float3] = []
     private var planeOrigin: simd_float3 = .zero
@@ -57,12 +67,13 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     private var cornerMarkNodes: [SCNNode] = []
 
     // 手指跟踪
-    private struct Tracked { var ema: simd_float3; var lastDown: Bool }
+    private struct Tracked { var ema: simd_float3; var lastDown: Bool; var sx: Float; var sy: Float }
     private var tracked: [String: Tracked] = [:]
     private var nextId = 0
     private var downFingers: [Int: (x: Float, y: Float, world: simd_float3)] = [:]
 
     private var lastFrame: ARFrame?
+    private var viewSize: CGSize = .zero
     private var frameCount = 0
     private var lastFpsTime = Date()
     private var lastDepthPreview = Date.distantPast
@@ -76,8 +87,10 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         port = d.integer(forKey: "port") == 0 ? 5055 : d.integer(forKey: "port")
         super.init()
         maxFingers = d.integer(forKey: "maxFingers") == 0 ? 2 : d.integer(forKey: "maxFingers")
-        let z = d.double(forKey: "zoom")
-        zoom = z > 0 ? CGFloat(z) : 1.0
+        let z = d.double(forKey: "camZoom")
+        camZoom = z > 0 ? CGFloat(z) : 1.0
+        lastAppliedZoom = camZoom
+        nativeZoom = camZoom
         for _ in 0..<10 {
             let s = makeDot(radius: 0.008, color: UIColor.cyan)
             s.isHidden = true
@@ -92,7 +105,29 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
 
     func attach(view: ARSCNView) {
         arView = view
+        viewSize = view.bounds.size
         for n in fingerNodes { view.scene.rootNode.addChildNode(n) }
+    }
+
+    // MARK: - 原生相机变焦
+
+    func setNativeZoom(_ z: CGFloat) {
+        let clamped = min(max(z, 1.0), 3.0)
+        camZoom = clamped
+        lastAppliedZoom = clamped
+        UserDefaults.standard.set(Double(clamped), forKey: "camZoom")
+        if abs(nativeZoom - clamped) > 0.001 {
+            DispatchQueue.main.async { self.nativeZoom = clamped }
+        }
+        guard let dev = AVCaptureDevice.default(for: .video) else { return }
+        do {
+            try dev.lockForConfiguration()
+            let maxZ = min(3.0, dev.activeFormat.videoMaxZoomFactor)
+            dev.videoZoomFactor = min(max(clamped, dev.minAvailableVideoZoomFactor), maxZ)
+            dev.unlockForConfiguration()
+        } catch {
+            status = "相机变焦失败"
+        }
     }
 
     // MARK: - 会话
@@ -108,6 +143,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         config.worldAlignment = .gravity
         session.delegate = self
         session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        setNativeZoom(camZoom)
     }
 
     // MARK: - 标定
@@ -116,6 +152,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         cornerWorld = []
         calibProgress = 0
         calibrated = false
+        adjustMode = false
         clearPlanePreview()
         status = "依次点屏幕四角：左上 → 右上 → 左下 → 右下"
     }
@@ -124,26 +161,25 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         cornerWorld = []
         calibProgress = 0
         calibrated = false
+        adjustMode = false
         clearPlanePreview()
         status = "已取消标定"
     }
 
     /// 把 AR 视图上的点击点转成世界坐标，存为屏幕角点
-    func addCalibrationTap(viewPoint: CGPoint, viewSize: CGSize) {
+    func addCalibrationTap(viewPoint: CGPoint) {
         guard cornerWorld.count < 4 else { return }
-        // 缩放是 SwiftUI 的 scaleEffect，UIKit 报上来的 viewPoint 已经是在未缩放坐标里的
-        let unzoom = viewPoint
         guard let frame = lastFrame else {
             status = "相机还没就绪，等一下再点"
             return
         }
+        let size = arView?.bounds.size ?? viewSize
 
-        // 1) 先用 ARKit 射线命中屏幕平面（LiDAR 下不需要先检测到平面）
+        // 1) ARKit 射线命中屏幕平面（最准）
         var world: simd_float3?
         if let view = arView {
-            let alignments: [ARRaycastQuery.TargetAlignment] = [.vertical, .any]
-            for al in alignments {
-                if let q = view.raycastQuery(from: unzoom, allowing: .estimatedPlane, alignment: al),
+            for al in [ARRaycastQuery.TargetAlignment.vertical, .any] {
+                if let q = view.raycastQuery(from: viewPoint, allowing: .estimatedPlane, alignment: al),
                    let hit = session.raycast(q).first {
                     let t = hit.worldTransform
                     world = simd_float3(t.columns.3.x, t.columns.3.y, t.columns.3.z)
@@ -151,17 +187,10 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
                 }
             }
         }
-
         // 2) 退路：深度反投影
         if world == nil, let depth = frame.sceneDepth {
-            let t = frame.displayTransform(for: .portrait, viewportSize: viewSize).inverted()
-            let norm = unzoom.applying(t)
-            if norm.x.isFinite, norm.y.isFinite, norm.x >= 0, norm.x <= 1, norm.y >= 0, norm.y <= 1 {
-                world = worldPoint(frame: frame, depth: depth,
-                                   imageNormX: Float(norm.x), imageNormY: Float(norm.y))
-            }
+            world = depthPoint(frame: frame, depth: depth, viewPoint: viewPoint, viewSize: size)
         }
-
         guard let p = world else {
             status = "这个点没测到深度（太暗/反光），挪一下再点"
             return
@@ -176,15 +205,30 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func finishCalibration() {
+        rebuildPlane()
+        guard planeN != .zero else { return }
+        calibrated = true
+        tracked.removeAll()
+        addPlanePreview()
+        let lu = simd_length(planeU), lv = simd_length(planeV)
+        let check = abs(simd_dot(cornerWorld[3] - cornerWorld[0], planeN))
+        status = String(format: "屏幕已锁定：%.0f×%.0f cm，右下误差 %.1f cm", lu * 100, lv * 100, check * 100)
+        refreshCornerViews()
+    }
+
+    private func rebuildPlane() {
+        guard cornerWorld.count == 4 else { planeN = .zero; return }
         let tl = cornerWorld[0], tr = cornerWorld[1], bl = cornerWorld[2], br = cornerWorld[3]
         let u = tr - tl
         let v = bl - tl
         let n = simd_cross(u, v)
         let lu = simd_length(u), lv = simd_length(v), ln = simd_length(n)
         guard lu > 0.05, lv > 0.05, ln > 0.0001 else {
+            planeN = .zero
             status = "四角点得不对（太近或斜了），重新标定"
             cornerWorld = []
             calibProgress = 0
+            calibrated = false
             clearPlanePreview()
             return
         }
@@ -192,11 +236,120 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         planeU = u
         planeV = v
         planeN = n / ln
-        let check = abs(simd_dot(br - tl, planeN))
-        calibrated = true
-        tracked.removeAll()
+        _ = br
+    }
+
+    // MARK: - 位置微调（拖动四角，重新锁定）
+
+    func toggleAdjustMode() {
+        guard calibrated else { return }
+        adjustMode.toggle()
+        refreshCornerViews()
+        status = adjustMode ? "拖动四个角可微调屏幕位置，调好再点「完成调整」" : "屏幕位置已更新"
+    }
+
+    func dragCorner(_ index: Int, to viewPoint: CGPoint) {
+        guard calibrated, index >= 0, index < 4, let frame = lastFrame else { return }
+        let size = arView?.bounds.size ?? viewSize
+        guard let p = rayPlanePoint(frame: frame, viewPoint: viewPoint, viewSize: size) else { return }
+        cornerWorld[index] = p
+        let oldN = planeN
+        // 用新角点重新拟合平面（保持其它角）
+        rebuildPlaneForDrag(fallbackNormal: oldN)
         addPlanePreview()
-        status = String(format: "屏幕已锁定：%.0f×%.0f cm，右下误差 %.1f cm", lu * 100, lv * 100, check * 100)
+        refreshCornerViews()
+    }
+
+    private func rebuildPlaneForDrag(fallbackNormal: simd_float3) {
+        guard cornerWorld.count == 4 else { return }
+        let tl = cornerWorld[0], tr = cornerWorld[1], bl = cornerWorld[2], br = cornerWorld[3]
+        let u = tr - tl, v = bl - tl
+        let n = simd_cross(u, v)
+        guard simd_length(u) > 0.05, simd_length(v) > 0.05, simd_length(n) > 0.0001 else { return }
+        planeOrigin = tl
+        planeU = u
+        planeV = v
+        planeN = n / simd_length(n)
+        _ = (br, fallbackNormal)
+    }
+
+    private func refreshCornerViews() {
+        guard calibrated, let frame = lastFrame else { cornerViews = []; return }
+        let size = arView?.bounds.size ?? viewSize
+        let pts = cornerWorld.compactMap { projectToView($0, frame: frame, viewSize: size) }
+        DispatchQueue.main.async { self.cornerViews = pts }
+    }
+
+    // MARK: - 几何：投影 / 射线
+
+    private func intrinsicsScaled(_ frame: ARFrame) -> (Float, Float, Float, Float) {
+        let k = frame.camera.intrinsics
+        return (k[0][0] * Float(camZoom), k[1][1] * Float(camZoom), k[2][0], k[2][1])
+    }
+
+    /// 世界坐标 → AR 视图坐标
+    private func projectToView(_ world: simd_float3, frame: ARFrame, viewSize size: CGSize) -> CGPoint? {
+        guard size.width > 0, size.height > 0 else { return nil }
+        let inv = simd_inverse(frame.camera.transform)
+        let pc = inv * simd_float4(world, 1)
+        let depth = -pc.z
+        guard depth > 0.01 else { return nil }
+        let (fx, fy, cx, cy) = intrinsicsScaled(frame)
+        let px = cx + fx * pc.x / depth
+        let py = cy - fy * pc.y / depth
+        let res = frame.camera.imageResolution
+        let norm = CGPoint(x: CGFloat(px / Float(res.width)), y: CGFloat(py / Float(res.height)))
+        let t = frame.displayTransform(for: .portrait, viewportSize: size)
+        return norm.applying(t)
+    }
+
+    /// AR 视图坐标 → 世界射线（沿相机变焦后的内参）
+    private func rayFromView(_ viewPoint: CGPoint, frame: ARFrame, viewSize size: CGSize) -> (simd_float3, simd_float3)? {
+        guard size.width > 0, size.height > 0 else { return nil }
+        let t = frame.displayTransform(for: .portrait, viewportSize: size).inverted()
+        let norm = viewPoint.applying(t)
+        let res = frame.camera.imageResolution
+        let px = Float(norm.x) * Float(res.width)
+        let py = Float(norm.y) * Float(res.height)
+        let (fx, fy, cx, cy) = intrinsicsScaled(frame)
+        let dx = (px - cx) / fx
+        let dy = -(py - cy) / fy
+        let dirCam = simd_normalize(simd_float3(dx, dy, -1))
+        let camT = frame.camera.transform
+        var dir = camT * simd_float4(dirCam, 0)
+        dir.w = 0
+        let origin = simd_float3(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
+        return (origin, simd_normalize(simd_float3(dir.x, dir.y, dir.z)))
+    }
+
+    /// 射线与当前屏幕平面求交
+    private func rayPlanePoint(frame: ARFrame, viewPoint: CGPoint, viewSize size: CGSize) -> simd_float3? {
+        guard planeN != .zero, let (o, d) = rayFromView(viewPoint, frame: frame, viewSize: size) else { return nil }
+        let denom = simd_dot(d, planeN)
+        guard abs(denom) > 1e-6 else { return nil }
+        let t = simd_dot(planeOrigin - o, planeN) / denom
+        guard t > 0 else { return nil }
+        return o + d * t
+    }
+
+    /// 视图点击点 + 深度 → 世界坐标（标定退路）
+    private func depthPoint(frame: ARFrame, depth: ARDepthData, viewPoint: CGPoint, viewSize size: CGSize) -> simd_float3? {
+        let frameData = frame
+        let t = frameData.displayTransform(for: .portrait, viewportSize: size).inverted()
+        let norm = viewPoint.applying(t)
+        guard norm.x.isFinite, norm.y.isFinite else { return nil }
+        // 用射线方向在深度图上取深度
+        let nx = Float(norm.x), ny = Float(norm.y)
+        guard let d = sampleDepth(depth: depth, camNormX: nx, camNormY: ny) else { return nil }
+        let res = frame.camera.imageResolution
+        let px = nx * Float(res.width)
+        let py = ny * Float(res.height)
+        let (fx, fy, cx, cy) = intrinsicsScaled(frame)
+        let xc = (px - cx) / fx * d
+        let yc = -(py - cy) / fy * d
+        let zc = -d
+        let w = frame.camera.transform * simd_float4(xc, yc, zc, 1)
+        return simd_float3(w.x, w.y, w.z)
     }
 
     // MARK: - 三维预览
@@ -214,6 +367,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         for n in cornerMarkNodes { n.removeFromParentNode() }
         planeNodes.removeAll()
         cornerMarkNodes.removeAll()
+        cornerViews = []
     }
 
     private func addPlanePreview() {
@@ -221,9 +375,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         clearPlanePreview()
         let tl = cornerWorld[0], tr = cornerWorld[1], bl = cornerWorld[2], br = cornerWorld[3]
 
-        // 半透明屏幕面板
-        let vertices: [SCNVector3] = [v3(tl), v3(tr), v3(bl), v3(br)]
-        let quad = SCNNode(geometry: quadGeometry(vertices))
+        let quad = SCNNode(geometry: quadGeometry([v3(tl), v3(tr), v3(bl), v3(br)]))
         let mat = SCNMaterial()
         mat.diffuse.contents = UIColor.cyan.withAlphaComponent(0.22)
         mat.isDoubleSided = true
@@ -232,7 +384,6 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         scene.rootNode.addChildNode(quad)
         planeNodes.append(quad)
 
-        // 边框四条线
         let pairs: [(simd_float3, simd_float3)] = [(tl, tr), (tr, br), (br, bl), (bl, tl)]
         for (a, b) in pairs {
             let line = SCNNode(geometry: lineGeometry(v3(a), v3(b)))
@@ -256,14 +407,12 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     private func quadGeometry(_ verts: [SCNVector3]) -> SCNGeometry {
         let src = SCNGeometrySource(vertices: verts)
         let idx: [Int32] = [0, 1, 2, 1, 3, 2]
-        let el = SCNGeometryElement(indices: idx, primitiveType: .triangles)
-        return SCNGeometry(sources: [src], elements: [el])
+        return SCNGeometry(sources: [src], elements: [SCNGeometryElement(indices: idx, primitiveType: .triangles)])
     }
 
     private func lineGeometry(_ a: SCNVector3, _ b: SCNVector3) -> SCNGeometry {
         let src = SCNGeometrySource(vertices: [a, b])
-        let el = SCNGeometryElement(indices: [Int32(0), Int32(1)], primitiveType: .line)
-        return SCNGeometry(sources: [src], elements: [el])
+        return SCNGeometry(sources: [src], elements: [SCNGeometryElement(indices: [Int32(0), Int32(1)], primitiveType: .line)])
     }
 
     private func updateFingerNodes() {
@@ -280,7 +429,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
 
     // MARK: - 深度采样 / 反投影
 
-    private func sampleDepth(depth: ARDepthData, nx: Float, ny: Float) -> Float? {
+    /// 输入：相机图像（变焦后）归一化坐标；返回深度图（1x 全视场）上的深度值
+    private func sampleDepth(depth: ARDepthData, camNormX nx: Float, camNormY ny: Float) -> Float? {
         let buf = depth.depthMap
         CVPixelBufferLockBaseAddress(buf, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
@@ -288,11 +438,16 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         let h = CVPixelBufferGetHeight(buf)
         guard let base = CVPixelBufferGetBaseAddress(buf) else { return nil }
         let bpr = CVPixelBufferGetBytesPerRow(buf)
-        let cx = Int(nx * Float(w))
-        let cy = Int(ny * Float(h))
+        // 变焦 = 中心裁剪：换算到深度图上的位置
+        let z = Float(max(camZoom, 1.0))
+        let dnx = 0.5 + (nx - 0.5) / z
+        let dny = 0.5 + (ny - 0.5) / z
+        guard dnx >= 0, dnx <= 1, dny >= 0, dny <= 1 else { return nil }
+        let cx = Int(dnx * Float(w))
+        let cy = Int(dny * Float(h))
         var vals: [Float] = []
-        for dy in -1...1 {
-            for dx in -1...1 {
+        for dy in -2...2 {
+            for dx in -2...2 {
                 let x = cx + dx, y = cy + dy
                 guard x >= 0, x < w, y >= 0, y < h else { continue }
                 let p = base.advanced(by: y * bpr + x * 4).assumingMemoryBound(to: Float32.self)
@@ -302,16 +457,17 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         }
         guard !vals.isEmpty else { return nil }
         vals.sort()
-        return vals[vals.count / 2]
+        // 用靠近中位数偏小的值（指尖表面），更稳
+        return vals[vals.count / 3]
     }
 
+    /// 相机图像归一化坐标（变焦后，landscape 左上原点）→ 世界坐标
     private func worldPoint(frame: ARFrame, depth: ARDepthData, imageNormX nx: Float, imageNormY ny: Float) -> simd_float3? {
-        guard let d = sampleDepth(depth: depth, nx: nx, ny: ny) else { return nil }
+        guard let d = sampleDepth(depth: depth, camNormX: nx, camNormY: ny) else { return nil }
         let res = frame.camera.imageResolution
         let px = nx * Float(res.width)
         let py = ny * Float(res.height)
-        let k = frame.camera.intrinsics
-        let fx = k[0][0], fy = k[1][1], cx = k[2][0], cy = k[2][1]
+        let (fx, fy, cx, cy) = intrinsicsScaled(frame)
         let xc = (px - cx) / fx * d
         let yc = -(py - cy) / fy * d
         let zc = -d
@@ -334,43 +490,35 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             return
         }
         let bpr = CVPixelBufferGetBytesPerRow(buf)
-        // 转成竖屏小图：竖屏宽 72，高按比例
         let pw = 72
         let ph = Int(Double(pw) * Double(w) / Double(h))
         var pixels = [UInt8](repeating: 0, count: pw * ph)
         for py in 0..<ph {
             for px in 0..<pw {
-                // 竖屏像素 → 横向深度图（顺时针转 90°）
                 let lx = Int((Double(py) + 0.5) / Double(ph) * Double(w))
                 let ly = Int((1.0 - (Double(px) + 0.5) / Double(pw)) * Double(h))
                 guard lx >= 0, lx < w, ly >= 0, ly < h else { continue }
                 let p = base.advanced(by: ly * bpr + lx * 4).assumingMemoryBound(to: Float32.self)
                 let d = p.pointee
-                var v: Float
-                if d.isFinite, d > 0.05, d < 5 {
-                    v = min(max((2.5 - d) / 2.2, 0), 1) * 255
-                } else {
-                    v = 0
-                }
+                let v: Float = (d.isFinite && d > 0.05 && d < 5) ? min(max((2.5 - d) / 2.2, 0), 1) * 255 : 0
                 pixels[py * pw + px] = UInt8(v)
             }
         }
         CVPixelBufferUnlockBaseAddress(buf, .readOnly)
-        let provider = CGDataProvider(data: Data(pixels) as CFData)!
-        let cg = CGImage(width: pw, height: ph, bitsPerComponent: 8, bitsPerPixel: 8,
-                         bytesPerRow: pw, space: CGColorSpaceCreateDeviceGray(),
-                         bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
-                         provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
-        if let cg = cg {
-            let img = UIImage(cgImage: cg, scale: 1, orientation: .up)
-            DispatchQueue.main.async { self.depthImage = img }
-        }
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+              let cg = CGImage(width: pw, height: ph, bitsPerComponent: 8, bitsPerPixel: 8,
+                               bytesPerRow: pw, space: CGColorSpaceCreateDeviceGray(),
+                               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                               provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return }
+        let img = UIImage(cgImage: cg, scale: 1, orientation: .up)
+        DispatchQueue.main.async { self.depthImage = img }
     }
 
     // MARK: - 帧回调
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         lastFrame = frame
+        if let arView = arView, arView.bounds.size != .zero { viewSize = arView.bounds.size }
         frameCount += 1
         let now = Date()
         if now.timeIntervalSince(lastFpsTime) >= 1.0 {
@@ -378,6 +526,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             frameCount = 0
             lastFpsTime = now
         }
+        if calibrated { refreshCornerViews() }
         guard let depth = frame.sceneDepth else { return }
         updateDepthPreview(depth)
         guard calibrated, sendEnabled else { return }
@@ -402,24 +551,30 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         guard let results = request.results, !results.isEmpty else {
             DispatchQueue.main.async {
                 self.tracked.removeAll()
+                self.candidateViews = []
                 self.emit(fingers: [])
             }
             return
         }
 
+        let size = viewSize
         let tips: [VNHumanHandPoseObservation.JointName] = [.indexTip, .middleTip, .ringTip, .littleTip, .thumbTip]
-        var candidates: [(key: String, world: simd_float3, conf: Float)] = []
+        var candidates: [(key: String, world: simd_float3)] = []
+        var debugPts: [CGPoint] = []
         for (hi, obs) in results.enumerated() {
             guard let pts = try? obs.recognizedPoints(.all) else { continue }
             for (ti, tip) in tips.enumerated() {
                 guard let p = pts[tip], p.confidence > 0.3 else { continue }
+                // Vision 归一化（竖屏，左下原点）→ 相机图像（横屏，左上原点，变焦后）
                 let vx = Float(p.location.x), vy = Float(p.location.y)
                 let nx = 1 - vy
                 let ny = 1 - vx
                 guard let w = worldPoint(frame: frame, depth: depth, imageNormX: nx, imageNormY: ny) else { continue }
-                candidates.append((key: "\(hi):\(ti)", world: w, conf: Float(p.confidence)))
+                candidates.append((key: "\(hi):\(ti)", world: w))
+                if let vp = projectToView(w, frame: frame, viewSize: size) { debugPts.append(vp) }
             }
         }
+        DispatchQueue.main.async { self.candidateViews = debugPts }
 
         let enter = touchEnter, exit = touchExit
         let maxF = maxFingers
@@ -433,14 +588,18 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             let ema = prev.map { $0.ema * 0.5 + c.world * 0.5 } ?? c.world
             let wasDown = prev?.lastDown ?? false
             let isDown = wasDown ? dist < exit : dist < enter
-            newTracked[c.key] = Tracked(ema: ema, lastDown: isDown)
             if isDown {
                 let uu = simd_dot(planeU, planeU), vv = simd_dot(planeV, planeV)
-                let a = simd_dot(ema - planeOrigin, planeU) / uu
-                let b = simd_dot(ema - planeOrigin, planeV) / vv
+                let a = min(max(simd_dot(ema - planeOrigin, planeU) / uu, 0), 1)
+                let b = min(max(simd_dot(ema - planeOrigin, planeV) / vv, 0), 1)
+                let sx = prev.map { $0.sx * 0.4 + a * 0.6 } ?? a
+                let sy = prev.map { $0.sy * 0.4 + b * 0.6 } ?? b
+                newTracked[c.key] = Tracked(ema: ema, lastDown: true, sx: sx, sy: sy)
                 if a >= -0.05, a <= 1.05, b >= -0.05, b <= 1.05 {
-                    touches.append((c.key, ema, min(max(a, 0), 1), min(max(b, 0), 1)))
+                    touches.append((c.key, ema, sx, sy))
                 }
+            } else {
+                newTracked[c.key] = Tracked(ema: ema, lastDown: false, sx: prev?.sx ?? 0, sy: prev?.sy ?? 0)
             }
         }
         tracked = newTracked
@@ -466,7 +625,10 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
                 nextId = (nextId + 1) % 10000
             }
             usedIds.insert(id)
-            out.append(TouchFinger(id: id, x: t.x, y: t.y, down: true))
+            // 屏幕点反投影到预览位置用于画圈
+            let worldScreen = planeOrigin + planeU * t.x + planeV * t.y
+            let vp = projectToView(worldScreen, frame: frame, viewSize: size) ?? .zero
+            out.append(TouchFinger(id: id, x: t.x, y: t.y, down: true, vx: vp.x, vy: vp.y))
             newDown[id] = (t.x, t.y, t.world)
         }
         downFingers = newDown

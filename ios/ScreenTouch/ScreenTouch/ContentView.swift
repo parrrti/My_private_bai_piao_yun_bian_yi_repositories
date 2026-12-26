@@ -4,25 +4,48 @@ struct ContentView: View {
     @StateObject private var engine = TouchEngine()
     @State private var showSettings = false
     @State private var showDepth = true
+    @State private var pinchBase: CGFloat = 1.0
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 ARViewContainer(engine: engine)
-                    .scaleEffect(engine.zoom)
-                    .clipped()
                     .ignoresSafeArea()
+                    .allowsHitTesting(!engine.adjustMode)
 
-                // 手指落点反馈（换算到缩放后的显示坐标）
+                // 指尖检测调试点（所有检测到的手指尖）
+                ForEach(Array(engine.candidateViews.enumerated()), id: \.offset) { _, p in
+                    Circle()
+                        .fill(Color.yellow.opacity(0.55))
+                        .frame(width: 10, height: 10)
+                        .position(p)
+                        .allowsHitTesting(false)
+                }
+
+                // 手指落点反馈
                 ForEach(engine.fingers) { f in
-                    let zx = (CGFloat(f.x) - 0.5) * engine.zoom + 0.5
-                    let zy = (CGFloat(f.y) - 0.5) * engine.zoom + 0.5
                     Circle()
                         .fill(Color.cyan.opacity(0.7))
                         .frame(width: 36, height: 36)
                         .overlay(Circle().stroke(Color.white, lineWidth: 2))
-                        .position(x: zx * geo.size.width, y: zy * geo.size.height)
+                        .position(x: f.vx, y: f.vy)
                         .allowsHitTesting(false)
+                }
+
+                // 屏幕四角微调手柄
+                if engine.adjustMode && engine.cornerViews.count == 4 {
+                    ForEach(0..<4, id: \.self) { i in
+                        Circle()
+                            .fill(Color.orange.opacity(0.85))
+                            .frame(width: 44, height: 44)
+                            .overlay(Text("\(i + 1)").foregroundStyle(.white).font(.caption.bold()))
+                            .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                            .position(engine.cornerViews[i])
+                            .gesture(
+                                DragGesture(coordinateSpace: .named("screen"))
+                                    .onChanged { v in engine.dragCorner(i, to: v.location) }
+                            )
+                    }
                 }
 
                 VStack(spacing: 8) {
@@ -74,14 +97,14 @@ struct ContentView: View {
 
                     Spacer()
 
-                    // 相机缩放
+                    // 原生相机缩放
                     HStack(spacing: 8) {
-                        Text(String(format: "x%.1f", engine.zoom))
+                        Text(String(format: "x%.1f", engine.nativeZoom))
                             .font(.caption.bold())
                             .foregroundStyle(.white)
-                        Slider(value: $engine.zoom, in: 1.0...3.0, step: 0.1)
+                        Slider(value: $engine.nativeZoom, in: 1.0...3.0, step: 0.1)
                             .frame(width: 160)
-                        Button("1x") { engine.zoom = 1.0 }
+                        Button("1x") { engine.nativeZoom = 1.0 }
                             .font(.caption)
                             .buttonStyle(.bordered)
                     }
@@ -90,12 +113,18 @@ struct ContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
 
                     // 底部控制条
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         Button(engine.calibrated ? "重新标定" : "标定屏幕") {
                             engine.beginCalibration()
                         }
                         .buttonStyle(.borderedProminent)
 
+                        if engine.calibrated {
+                            Button(engine.adjustMode ? "完成调整" : "调位置") {
+                                engine.toggleAdjustMode()
+                            }
+                            .buttonStyle(.bordered)
+                        }
                         if engine.calibProgress > 0 && !engine.calibrated {
                             Button("取消") { engine.cancelCalibration() }
                                 .buttonStyle(.bordered)
@@ -112,7 +141,20 @@ struct ContentView: View {
                     .padding(.bottom, 24)
                 }
             }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .coordinateSpace(name: "screen")
+            .simultaneousGesture(
+                MagnificationGesture()
+                    .onChanged { v in
+                        engine.nativeZoom = min(max(pinchBase * v, 1.0), 3.0)
+                    }
+                    .onEnded { _ in
+                        pinchBase = engine.nativeZoom
+                    }
+            )
+            .onAppear { pinchBase = engine.nativeZoom }
         }
+        .ignoresSafeArea()
         .sheet(isPresented: $showSettings) {
             SettingsView(engine: engine)
         }
