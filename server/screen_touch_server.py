@@ -412,6 +412,91 @@ def print_banner(port, width, height):
     print(line, flush=True)
 
 
+def show_pattern():
+    """全屏黑底 + 四角 10%/90% 处白色方块，手机端「自动定位」用。Esc 退出。"""
+    import tkinter as tk
+    root = tk.Tk()
+    root.attributes("-fullscreen", True)
+    root.configure(bg="black")
+    canvas = tk.Canvas(root, bg="black", highlightthickness=0)
+    canvas.pack(fill="both", expand=True)
+
+    def draw():
+        w = root.winfo_screenwidth()
+        h = root.winfo_screenheight()
+        m = int(min(w, h) * 0.06)
+        canvas.delete("all")
+        for fx, fy in [(0.1, 0.1), (0.9, 0.1), (0.1, 0.9), (0.9, 0.9)]:
+            cx, cy = int(w * fx), int(h * fy)
+            canvas.create_rectangle(cx - m // 2, cy - m // 2, cx + m // 2, cy + m // 2, fill="white", outline="white")
+        root.after(500, draw)
+
+    draw()
+    root.bind("<Escape>", lambda e: root.destroy())
+    print("标定图案已全屏显示：手机点「自动定位」后按 Esc 退出图案", flush=True)
+    root.mainloop()
+
+
+def serve_loop(args, inj, sock):
+    last_frame = time.time()
+    start_time = time.time()
+    last_peer = None
+    last_rx = time.time()
+    told_wait = False
+    prev_down_count = 0
+    try:
+        while True:
+            try:
+                data, addr = sock.recvfrom(65535)
+            except socket.timeout:
+                if inj.active and time.time() - last_frame > 0.5:
+                    inj.release_all()
+                if last_peer is None and not told_wait and time.time() - start_time > 10:
+                    told_wait = True
+                    ips = ", ".join(local_ips()) or "?"
+                    print(f"⚠ 还没收到手机数据。手机「设置」里 IP 要填 {ips}，端口 {args.port}，且同一 Wi-Fi；Windows 防火墙要允许 python/ScreenTouchServer.exe 的 UDP 入站。", flush=True)
+                if last_peer is not None and time.time() - last_rx > 10:
+                    print(f"⚠ 超过 10 秒没收到 {last_peer[0]} 的数据了（手机暂停/退出/掉 Wi-Fi？）", flush=True)
+                    last_peer = None
+                continue
+            if last_peer != addr:
+                last_peer = addr
+                print(f"✓ 手机已连上: {addr[0]}:{addr[1]}", flush=True)
+            last_rx = time.time()
+            try:
+                msg = json.loads(data.decode("utf-8"))
+            except Exception as exc:
+                print("bad packet:", exc, flush=True)
+                continue
+            fingers = msg.get("fingers", [])
+            if args.verbose:
+                print(time.strftime("%H:%M:%S"), addr[0], fingers, flush=True)
+            inj.apply(fingers)
+            last_frame = time.time()
+            down_now = [f for f in fingers if f.get("down", True)]
+            if len(down_now) != prev_down_count:
+                if down_now:
+                    pts = ", ".join("(%d,%d)" % (int(round(float(f["x"]) * (args.width - 1))),
+                                                 int(round(float(f["y"]) * (args.height - 1))))
+                                    for f in down_now)
+                    print(f"✓ 收到触摸：{len(down_now)} 指点 {pts}", flush=True)
+                else:
+                    print("✓ 手指抬起", flush=True)
+            prev_down_count = len(down_now)
+            try:
+                sock.sendto(("{\"ack\":%s}" % msg.get("t", 0)).encode(), addr)
+            except Exception:
+                pass
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            inj.release_all()
+        except Exception:
+            pass
+        print("\nexit", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--width", type=int, default=None)
@@ -419,6 +504,7 @@ def main():
     ap.add_argument("--no-pause", action="store_true", help="出错退出时不暂停")
     ap.add_argument("--mouse", action="store_true", help="兼容旧参数（现在默认就是鼠标注入）")
     ap.add_argument("--touch", action="store_true", help="Windows: 改用 InjectTouchInput 原生触摸注入（默认 SendInput 鼠标）")
+    ap.add_argument("--pattern", action="store_true", help="全屏显示 4 个白色标定方块（手机点「自动定位」可精确锁定，Esc 退出）")
     ap.add_argument("--port", type=int, default=5055)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--verbose", action="store_true")
@@ -448,78 +534,27 @@ def main():
             print("模式: SendInput 绝对鼠标注入（默认，兼容所有程序；想试原生触摸加 --touch）")
     else:
         inj = TouchInjector(args.width, args.height)
+
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((args.host, args.port))
     sock.settimeout(1.0)
     print(f"listening on udp://{args.host}:{args.port} -> {args.width}x{args.height}", flush=True)
 
-    last_frame = time.time()
-    start_time = time.time()
-    last_peer = None
-    last_rx = time.time()
-    told_wait = False
-    prev_down_count = 0
-    last_disk_check = time.time()
-    try:
-        while True:
-            try:
-                data, addr = sock.recvfrom(65535)
-            except socket.timeout:
-                # 超过 0.5s 没收到帧，强制抬起防止卡住
-                if inj.active and time.time() - last_frame > 0.5:
-                    inj.release_all()
-                if last_peer is None and not told_wait and time.time() - start_time > 10:
-                    told_wait = True
-                    ips = ", ".join(local_ips()) or "?"
-                    print(f"⚠ 还没收到手机数据。手机「设置」里 IP 要填 {ips}，端口 {args.port}，且同一 Wi-Fi；Windows 防火墙要允许 python/ScreenTouchServer.exe 的 UDP 入站。", flush=True)
-                if last_peer is not None and time.time() - last_rx > 10:
-                    print(f"⚠ 超过 10 秒没收到 {last_peer[0]} 的数据了（手机暂停/退出/掉 Wi-Fi？）", flush=True)
-                    last_peer = None
-                continue
-            if last_peer != addr:
-                last_peer = addr
-                print(f"✓ 手机已连上: {addr[0]}:{addr[1]}", flush=True)
-            last_rx = time.time()
-            try:
-                msg = json.loads(data.decode("utf-8"))
-            except Exception as exc:
-                print("bad packet:", exc, flush=True)
-                continue
-            fingers = msg.get("fingers", [])
-            if args.verbose:
-                print(time.strftime("%H:%M:%S"), addr[0], fingers, flush=True)
-            inj.apply(fingers)
-            last_frame = time.time()
-            # 给操作者反馈：触摸点变化
-            down_now = [f for f in fingers if f.get("down", True)]
-            if len(down_now) != prev_down_count:
-                if down_now:
-                    pts = ", ".join("(%d,%d)" % (int(round(float(f["x"]) * (args.width - 1))),
-                                                 int(round(float(f["y"]) * (args.height - 1))))
-                                    for f in down_now)
-                    print(f"✓ 收到触摸：{len(down_now)} 指点 {pts}", flush=True)
-                else:
-                    print("✓ 手指抬起", flush=True)
-            prev_down_count = len(down_now)
-            try:
-                sock.sendto(("{\"ack\":%s}" % msg.get("t", 0)).encode(), addr)
-            except Exception:
-                pass
-    except KeyboardInterrupt:
-        pass
-    finally:
-        try:
-            inj.release_all()
-        except Exception:
-            pass
-        print("\nexit", flush=True)
+    if args.pattern:
+        import threading
+        t = threading.Thread(target=serve_loop, args=(args, inj, sock), daemon=True)
+        t.start()
+        print("模式: --pattern 全屏标定图案（四个白块，按 Esc 退出图案）", flush=True)
+        show_pattern()
+        sys.exit(0)
+    serve_loop(args, inj, sock)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except Exception as exc:
+    except Exception:
         import traceback
         traceback.print_exc()
         if sys.platform == "win32" and "--no-pause" not in sys.argv:

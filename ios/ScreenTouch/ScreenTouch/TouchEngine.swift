@@ -533,12 +533,88 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         status = String(format: "已等比例矫正：%.0f×%.0f cm（误差 %.1f cm）", lu * 100, lv * 100, rms)
     }
 
+    /// 检测电脑全屏显示的 4 个白色标定方块（服务端 --pattern 模式）
+    private func detectPatternMarkers(frame: ARFrame, depth: ARDepthData) -> [simd_float3]? {
+        let req = VNDetectRectanglesRequest()
+        req.maximumObservations = 12
+        req.minimumSize = 0.008
+        req.minimumAspectRatio = 0.7
+        req.maximumAspectRatio = 1.4
+        req.minimumConfidence = 0.35
+        req.quadratureTolerance = 30
+        let handler = VNImageRequestHandler(cvPixelBuffer: frame.capturedImage,
+                                            orientation: currentFront ? .leftMirrored : .right,
+                                            options: [:])
+        do { try handler.perform([req]) } catch { return nil }
+        let obs = req.results ?? []
+        struct Item { var vx: Float; var vy: Float; var world: simd_float3; var area: Float }
+        var items: [Item] = []
+        for o in obs {
+            let b = o.boundingBox
+            let w = Float(b.width), h = Float(b.height)
+            guard h > 0.001 else { continue }
+            let asp = w / h
+            let area = w * h
+            guard asp > 0.7, asp < 1.4, area > 0.0002, area < 0.08 else { continue }
+            let vx = Float(b.midX), vy = Float(b.midY)
+            // Vision 归一化（竖屏，左下原点）→ 相机图像（横屏，左上原点，变焦后）
+            let nx = 1 - vy
+            let ny = 1 - vx
+            guard let wpt = worldPoint(frame: frame, depth: depth, imageNormX: nx, imageNormY: ny) else { continue }
+            items.append(Item(vx: vx, vy: vy, world: wpt, area: area))
+        }
+        guard items.count >= 4 else { return nil }
+        // 取面积最大的 4 个
+        let top = items.sorted { $0.area > $1.area }.prefix(4)
+        let arr = Array(top)
+        // 用屏幕俯视坐标（x 右，y 下）排序四角
+        var bestTL = 0, bestBR = 0, bestTR = 0, bestBL = 0
+        var minSum = Float.greatestFiniteMagnitude, maxSum = -Float.greatestFiniteMagnitude
+        var maxDiff = -Float.greatestFiniteMagnitude, minDiff = Float.greatestFiniteMagnitude
+        for (i, it) in arr.enumerated() {
+            let sx = it.vx, sy = 1 - it.vy
+            if sx + sy < minSum { minSum = sx + sy; bestTL = i }
+            if sx + sy > maxSum { maxSum = sx + sy; bestBR = i }
+            if sx - sy > maxDiff { maxDiff = sx - sy; bestTR = i }
+            if sx - sy < minDiff { minDiff = sx - sy; bestBL = i }
+        }
+        let ids = Set([bestTL, bestTR, bestBL, bestBR])
+        guard ids.count == 4 else { return nil }
+        return [arr[bestTL].world, arr[bestTR].world, arr[bestBL].world, arr[bestBR].world]
+    }
+
     /// 自动检测画面里的矩形（电脑屏幕）并定位
     func autoLocate() {
         guard let frame = lastFrame else { status = "相机还没就绪"; return }
         let depth: ARDepthData?
         if highPrecision { depth = frame.smoothedSceneDepth ?? frame.sceneDepth } else { depth = frame.sceneDepth ?? frame.smoothedSceneDepth }
         guard let depth = depth else { status = "没有深度数据"; return }
+        // 优先：检测电脑屏幕上的 4 个白色标定方块（服务端 --pattern）
+        if let m = detectPatternMarkers(frame: frame, depth: depth) {
+            let tl = m[0], tr = m[1], bl = m[2], br = m[3]
+            let u = (tr - tl) / 0.8
+            let v = (bl - tl) / 0.8
+            cornerWorld = [
+                tl - u * 0.1 - v * 0.1,
+                tr + u * 0.1 - v * 0.1,
+                bl - u * 0.1 + v * 0.1,
+                br + u * 0.1 + v * 0.1,
+            ]
+            let rms = rectifyRectangle()
+            rebuildPlane()
+            guard planeN != .zero else { status = "标定方块定位无效，请重试"; return }
+            calibrated = true
+            adjustMode = true
+            adjustBase = cornerWorld
+            nudgeOffsets = Array(repeating: .zero, count: 4)
+            selectedCorner = nil
+            addPlanePreview()
+            refreshCornerViews()
+            let lu = simd_length(planeU), lv = simd_length(planeV)
+            status = String(format: "标定方块定位成功：%.0f×%.0f cm（误差 %.1f cm）", lu * 100, lv * 100, rms)
+            return
+        }
+
         let request = VNDetectRectanglesRequest()
         request.maximumObservations = 5
         request.minimumAspectRatio = 0.3
@@ -557,7 +633,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             a.boundingBox.width * a.boundingBox.height > b.boundingBox.width * b.boundingBox.height
         }
         guard !obs.isEmpty else {
-            status = "没自动检测到屏幕，手动点四角或调位置"
+            status = "没检测到标定方块/屏幕：电脑端加 --pattern 显示四个白块再点「自动定位」，或手动标定"
             return
         }
         let target = Float(screenW) / Float(screenH)
