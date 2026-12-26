@@ -40,10 +40,20 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         didSet { UserDefaults.standard.set(maxFingers, forKey: "maxFingers") }
     }
     @Published var touchEnter: Float = 0.015 {
-        didSet { if !initializing { UserDefaults.standard.set(touchEnter, forKey: "touchEnter") } }
+        didSet {
+            if !initializing {
+                let v = min(max(touchEnter, 0.004), 0.2)
+                UserDefaults.standard.set(v, forKey: "touchEnter")
+            }
+        }
     }
     @Published var touchExit: Float = 0.035 {
-        didSet { if !initializing { UserDefaults.standard.set(touchExit, forKey: "touchExit") } }
+        didSet {
+            if !initializing {
+                let v = min(max(touchExit, 0.008), 0.3)
+                UserDefaults.standard.set(v, forKey: "touchExit")
+            }
+        }
     }
     @Published var sendEnabled: Bool = true {
         didSet { if !initializing { UserDefaults.standard.set(sendEnabled, forKey: "sendEnabled") } }
@@ -132,6 +142,10 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         // 恢复全部设置
         if d.object(forKey: "touchEnter") != nil { touchEnter = Float(d.double(forKey: "touchEnter")) }
         if d.object(forKey: "touchExit") != nil { touchExit = Float(d.double(forKey: "touchExit")) }
+        // 防御：历史版本可能存过 0/非法值，恢复默认
+        if !(touchEnter >= 0.004 && touchEnter <= 0.2) { touchEnter = 0.015 }
+        if !(touchExit >= 0.008 && touchExit <= 0.3) { touchExit = 0.035 }
+        if touchExit < touchEnter { touchExit = max(0.035, touchEnter * 1.5) }
         if d.object(forKey: "sendEnabled") != nil { sendEnabled = d.bool(forKey: "sendEnabled") }
         if d.object(forKey: "highPrecision") != nil { highPrecision = d.bool(forKey: "highPrecision") }
         if d.object(forKey: "useFrontCamera") != nil { useFrontCamera = d.bool(forKey: "useFrontCamera") }
@@ -931,7 +945,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         emit(fingers: out)
     }
 
-    private func enterDebug() -> Float { touchEnter * 100 > 0 ? touchEnter : 0.015 }
+    private func enterDebug() -> Float { max(touchEnter, 0.001) }
 
     private func emit(fingers: [TouchFinger]) {
         DispatchQueue.main.async {
