@@ -125,6 +125,10 @@ struct ContentView: View {
                             }
                             .buttonStyle(.bordered)
                         }
+                        if engine.adjustMode {
+                            Button("矫正矩形") { engine.autoRectifyNow() }
+                                .buttonStyle(.bordered)
+                        }
                         if engine.calibProgress > 0 && !engine.calibrated {
                             Button("取消") { engine.cancelCalibration() }
                                 .buttonStyle(.bordered)

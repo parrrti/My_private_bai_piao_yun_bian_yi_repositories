@@ -242,15 +242,88 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
+    /// 四角自动拟合为矩形（手点不可能点出完美矩形）
+    @discardableResult
+    func rectifyRectangle() -> CGFloat {
+        guard cornerWorld.count == 4 else { return 0 }
+        let p0 = cornerWorld[0], p1 = cornerWorld[1], p2 = cornerWorld[2], p3 = cornerWorld[3]
+        let e1 = simd_normalize(p1 - p0)
+        var n = simd_cross(p1 - p0, p2 - p0)
+        guard simd_length(n) > 1e-6 else { return 0 }
+        n = simd_normalize(n)
+        let e2 = simd_normalize(simd_cross(n, e1))
+        let pts = [p0, p1, p2, p3].map { simd_float2(simd_dot($0 - p0, e1), simd_dot($0 - p0, e2)) }
+        let c = simd_float2((pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4,
+                            (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4)
+        let signs: [(Float, Float)] = [(-1, -1), (1, -1), (-1, 1), (1, 1)]
+
+        func evaluate(_ theta: Float) -> (Float, Float, Float, Float) { // (err, a, b, theta)
+            let ct = cos(theta), st = sin(theta)
+            var xs: [Float] = [], ys: [Float] = []
+            for (i, q) in pts.enumerated() {
+                let dx = q.x - c.x, dy = q.y - c.y
+                // R(-theta)
+                let xr = ct * dx + st * dy
+                let yr = -st * dx + ct * dy
+                xs.append(xr * signs[i].0)
+                ys.append(yr * signs[i].1)
+            }
+            let a = xs.reduce(0, +) / 4
+            let b = ys.reduce(0, +) / 4
+            guard a > 0.01, b > 0.01 else { return (Float.greatestFiniteMagnitude, 0, 0, theta) }
+            let ct2 = cos(theta), st2 = sin(theta)
+            var err: Float = 0
+            for (i, q) in pts.enumerated() {
+                let dx = q.x - c.x, dy = q.y - c.y
+                let xr = ct2 * dx + st2 * dy
+                let yr = -st2 * dx + ct2 * dy
+                let ex = xr - signs[i].0 * a
+                let ey = yr - signs[i].1 * b
+                err += ex * ex + ey * ey
+            }
+            return (err, a, b, theta)
+        }
+
+        var best = (err: Float.greatestFiniteMagnitude, a: Float(0), b: Float(0), theta: Float(0))
+        // 粗搜 ±30°
+        var t: Float = -0.52
+        while t <= 0.52 {
+            let r = evaluate(t)
+            if r.0 < best.err { best = r }
+            t += 0.01
+        }
+        // 细搜
+        var t2 = best.theta - 0.02
+        while t2 <= best.theta + 0.02 {
+            let r = evaluate(t2)
+            if r.0 < best.err { best = r }
+            t2 += 0.002
+        }
+        guard best.a > 0.01, best.b > 0.01 else { return 0 }
+
+        // 矩形四角（局部坐标系里）
+        let ct = cos(best.theta), st = sin(best.theta)
+        var newCorners: [simd_float3] = []
+        for (sx, sy) in signs {
+            let lx = sx * best.a, ly = sy * best.b
+            let wx = c.x + ct * lx - st * ly
+            let wy = c.y + st * lx + ct * ly
+            newCorners.append(p0 + e1 * wx + e2 * wy)
+        }
+        cornerWorld = newCorners
+        let rms = sqrt(best.err / 8) * 100 // cm
+        return rms
+    }
+
     private func finishCalibration() {
+        let rms = rectifyRectangle()
         rebuildPlane()
         guard planeN != .zero else { return }
         calibrated = true
         tracked.removeAll()
         addPlanePreview()
         let lu = simd_length(planeU), lv = simd_length(planeV)
-        let check = abs(simd_dot(cornerWorld[3] - cornerWorld[0], planeN))
-        status = String(format: "屏幕已锁定：%.0f×%.0f cm，右下误差 %.1f cm", lu * 100, lv * 100, check * 100)
+        status = String(format: "屏幕已锁定并矫正为矩形：%.0f×%.0f cm（拟合误差 %.1f cm）", lu * 100, lv * 100, rms)
         refreshCornerViews()
     }
 
@@ -284,6 +357,16 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         adjustMode.toggle()
         refreshCornerViews()
         status = adjustMode ? "拖动四个角可微调屏幕位置，调好再点「完成调整」" : "屏幕位置已更新"
+    }
+
+    func autoRectifyNow() {
+        guard calibrated else { return }
+        let rms = rectifyRectangle()
+        rebuildPlane()
+        addPlanePreview()
+        refreshCornerViews()
+        let lu = simd_length(planeU), lv = simd_length(planeV)
+        status = String(format: "已重新矫正为矩形：%.0f×%.0f cm（误差 %.1f cm）", lu * 100, lv * 100, rms)
     }
 
     func dragCorner(_ index: Int, to viewPoint: CGPoint) {
