@@ -1,0 +1,6 @@
+conjure/
+*.ipa
+Payload/
+ios/ScreenTouch/build/
+ios/ScreenTouch/ScreenTouch.xcodeproj/
+__pycache__/
