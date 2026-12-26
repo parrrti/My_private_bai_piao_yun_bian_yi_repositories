@@ -260,6 +260,13 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+                Section("坐标方向") {
+                    Toggle("左右翻转 X", isOn: $engine.flipX)
+                    Toggle("上下翻转 Y", isOn: $engine.flipY)
+                    Text("手在右上角鼠标跑到左下角时，X 和 Y 都翻转即可。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 Section("触摸") {
                     Stepper("最多同时 \(engine.maxFingers) 根手指", value: $engine.maxFingers, in: 1...10)
                     HStack {

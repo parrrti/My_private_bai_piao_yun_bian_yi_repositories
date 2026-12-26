@@ -54,6 +54,12 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             if !initializing && useFrontCamera != oldValue { restartSession() }
         }
     }
+    @Published var flipX: Bool = true {
+        didSet { if !initializing { UserDefaults.standard.set(flipX, forKey: "flipX") } }
+    }
+    @Published var flipY: Bool = true {
+        didSet { if !initializing { UserDefaults.standard.set(flipY, forKey: "flipY") } }
+    }
     @Published var highPrecision: Bool = true {
         didSet { if !initializing { UserDefaults.standard.set(highPrecision, forKey: "highPrecision") } }
     }
@@ -130,6 +136,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         if d.object(forKey: "highPrecision") != nil { highPrecision = d.bool(forKey: "highPrecision") }
         if d.object(forKey: "useFrontCamera") != nil { useFrontCamera = d.bool(forKey: "useFrontCamera") }
         if d.object(forKey: "maxFingers") != nil { maxFingers = d.integer(forKey: "maxFingers") }
+        if d.object(forKey: "flipX") != nil { flipX = d.bool(forKey: "flipX") }
+        if d.object(forKey: "flipY") != nil { flipY = d.bool(forKey: "flipY") }
         for _ in 0..<10 {
             let s = makeDot(radius: 0.008, color: UIColor.cyan)
             s.isHidden = true
@@ -877,8 +885,10 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
                 let uu = simd_dot(planeU, planeU), vv = simd_dot(planeV, planeV)
                 let a = min(max(simd_dot(ema - planeOrigin, planeU) / uu, 0), 1)
                 let b = min(max(simd_dot(ema - planeOrigin, planeV) / vv, 0), 1)
-                let sx = prev.map { $0.sx * 0.4 + a * 0.6 } ?? a
-                let sy = prev.map { $0.sy * 0.4 + b * 0.6 } ?? b
+                var sx = prev.map { $0.sx * 0.4 + a * 0.6 } ?? a
+                var sy = prev.map { $0.sy * 0.4 + b * 0.6 } ?? b
+                if flipX { sx = 1 - sx }
+                if flipY { sy = 1 - sy }
                 newTracked[c.key] = Tracked(ema: ema, lastDown: true, sx: sx, sy: sy,
                                             pendingRaw: pendRaw, pendingSince: pendSince)
                 touches.append((c.key, ema, sx, sy))
