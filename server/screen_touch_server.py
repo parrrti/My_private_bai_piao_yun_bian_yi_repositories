@@ -183,6 +183,7 @@ class WinMouseInjector:
         self.user32.SendInput.restype = wintypes.UINT
         self.active: dict[int, tuple[int, int]] = {}
         self.down_seen: set[int] = set()
+        self._dbg: dict[int, tuple[float, bool]] = {}
         self.dragging = False
         self.last_pos = (-1, -1)
 
@@ -207,6 +208,19 @@ class WinMouseInjector:
         self._send(self.MOUSEEVENTF_MOVE | self.MOUSEEVENTF_ABSOLUTE, ax, ay)
 
     def apply(self, fingers: list[dict]):
+        # 50ms 去抖：同一手指 50ms 内不允许反相切换，防止抬手/放手指重复刷
+        now = time.time()
+        debounced = []
+        for f in fingers:
+            fid = int(f.get("id", 0))
+            want_down = bool(f.get("down", True))
+            last_t, last_state = self._dbg.get(fid, (0.0, False))
+            if fid in self._dbg and want_down != last_state and now - last_t < 0.05:
+                want_down = last_state  # 保持原状态
+            if fid not in self._dbg or want_down != last_state:
+                self._dbg[fid] = (now, want_down)
+            debounced.append({**f, "down": want_down})
+        fingers = debounced
         seen = set()
         first = None
         for f in fingers:
@@ -271,6 +285,7 @@ class TouchInjector:
             version=1,
         )
         self.active: dict[int, int] = {}  # finger id -> slot
+        self._dbg: dict[int, tuple[float, bool]] = {}
         self.next_slot = 0
         self.down_seen: set[int] = set()
 
@@ -299,6 +314,19 @@ class TouchInjector:
         self.dev.write(e.EV_ABS, e.ABS_MT_TRACKING_ID, -1)
 
     def apply(self, fingers: list[dict]):
+        # 50ms 去抖：同一手指 50ms 内不允许反相切换，防止抬手/放手指重复刷
+        now = time.time()
+        debounced = []
+        for f in fingers:
+            fid = int(f.get("id", 0))
+            want_down = bool(f.get("down", True))
+            last_t, last_state = self._dbg.get(fid, (0.0, False))
+            if fid in self._dbg and want_down != last_state and now - last_t < 0.05:
+                want_down = last_state  # 保持原状态
+            if fid not in self._dbg or want_down != last_state:
+                self._dbg[fid] = (now, want_down)
+            debounced.append({**f, "down": want_down})
+        fingers = debounced
         seen = set()
         for f in fingers:
             fid = int(f.get("id", 0))

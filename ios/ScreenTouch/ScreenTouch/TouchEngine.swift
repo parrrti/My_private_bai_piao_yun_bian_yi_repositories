@@ -90,7 +90,14 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     private var cornerMarkNodes: [SCNNode] = []
 
     // 手指跟踪
-    private struct Tracked { var ema: simd_float3; var lastDown: Bool; var sx: Float; var sy: Float }
+    private struct Tracked {
+        var ema: simd_float3
+        var lastDown: Bool       // 去抖后实际生效的状态
+        var sx: Float
+        var sy: Float
+        var pendingRaw: Bool?    // 原始状态变化等待确认
+        var pendingSince: TimeInterval = 0
+    }
     private var tracked: [String: Tracked] = [:]
     private var nextId = 0
     private var downFingers: [Int: (x: Float, y: Float, world: simd_float3)] = [:]
@@ -850,20 +857,35 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             let dist = abs(simd_dot(rel, planeN))
             let prev = tracked[c.key]
             let ema = prev.map { $0.ema * 0.5 + c.world * 0.5 } ?? c.world
-            let wasDown = prev?.lastDown ?? false
-            let isDown = wasDown ? dist < exit : dist < enter
-            if isDown {
+            let lastDown = prev?.lastDown ?? false
+            let rawDown = lastDown ? dist < exit : dist < enter
+            // 50ms 去抖：原始状态要稳定保持 50ms 才真正生效，避免快速抬手/放手抖动
+            var effDown = lastDown
+            var pendRaw = prev?.pendingRaw
+            var pendSince = prev?.pendingSince ?? 0
+            let nowTs = frame.timestamp
+            if rawDown == lastDown {
+                pendRaw = nil
+            } else if pendRaw != rawDown {
+                pendRaw = rawDown
+                pendSince = nowTs
+            } else if nowTs - pendSince >= 0.050 {
+                effDown = rawDown
+                pendRaw = nil
+            }
+            if effDown {
                 let uu = simd_dot(planeU, planeU), vv = simd_dot(planeV, planeV)
                 let a = min(max(simd_dot(ema - planeOrigin, planeU) / uu, 0), 1)
                 let b = min(max(simd_dot(ema - planeOrigin, planeV) / vv, 0), 1)
                 let sx = prev.map { $0.sx * 0.4 + a * 0.6 } ?? a
                 let sy = prev.map { $0.sy * 0.4 + b * 0.6 } ?? b
-                newTracked[c.key] = Tracked(ema: ema, lastDown: true, sx: sx, sy: sy)
-                if a >= -0.05, a <= 1.05, b >= -0.05, b <= 1.05 {
-                    touches.append((c.key, ema, sx, sy))
-                }
+                newTracked[c.key] = Tracked(ema: ema, lastDown: true, sx: sx, sy: sy,
+                                            pendingRaw: pendRaw, pendingSince: pendSince)
+                touches.append((c.key, ema, sx, sy))
             } else {
-                newTracked[c.key] = Tracked(ema: ema, lastDown: false, sx: prev?.sx ?? 0, sy: prev?.sy ?? 0)
+                newTracked[c.key] = Tracked(ema: ema, lastDown: false,
+                                            sx: prev?.sx ?? 0, sy: prev?.sy ?? 0,
+                                            pendingRaw: pendRaw, pendingSince: pendSince)
             }
         }
         tracked = newTracked
