@@ -135,6 +135,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     private var downFingers: [Int: (x: Float, y: Float, world: simd_float3)] = [:]
 
     private var lastFrame: ARFrame?
+    private var lastDepthMap: CVPixelBuffer?
     private var viewSize: CGSize = .zero
     private var frameCount = 0
     private var lastFpsTime = Date()
@@ -353,7 +354,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             }
         }
         // 2) 退路：深度反投影
-        if world == nil, let dm = depthMapFor(frame) {
+        if world == nil, let dm = lastDepthMap ?? depthMapFor(frame) {
             world = depthPoint(frame: frame, depthMap: dm, viewPoint: viewPoint, viewSize: size)
         }
         guard let p = world else {
@@ -608,7 +609,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     /// 自动检测画面里的矩形（电脑屏幕）并定位
     func autoLocate() {
         guard let frame = lastFrame else { status = "相机还没就绪"; return }
-        guard let depthMap = depthMapFor(frame) else { status = "没有深度数据（前置需人脸在画面里/原深感支持）"; return }
+        guard let depthMap = lastDepthMap ?? depthMapFor(frame) else { status = "没有深度数据（前置需人脸在画面里/原深感支持）"; return }
         // 优先：检测电脑屏幕上的 4 个白色标定方块（服务端 --pattern）
         if let m = detectPatternMarkers(frame: frame, depthMap: depthMap) {
             let tl = m[0], tr = m[1], bl = m[2], br = m[3]
@@ -1001,6 +1002,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         }
         if calibrated { refreshCornerViews() }
         guard let depthMap = depthMapFor(frame) else { return }
+        lastDepthMap = depthMap
         updateDepthPreview(depthMap)
         guard calibrated, sendEnabled else { return }
         if processing { return }
