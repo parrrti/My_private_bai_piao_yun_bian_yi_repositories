@@ -180,6 +180,13 @@ struct SettingsView: View {
                     TextField("端口", text: $port)
                         .keyboardType(.numberPad)
                 }
+                Section("相机") {
+                    Toggle("前置原深感摄像头（短距高精度，需人脸在画面里）", isOn: $engine.useFrontCamera)
+                    Toggle("高精度深度（平滑深度图）", isOn: $engine.highPrecision)
+                    Text("后置 = 广角+LiDAR，远距离；前置原深感 = 近距离高精度，但要求拍到人脸。切换后需重新标定。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 Section("触摸") {
                     Stepper("最多同时 \(engine.maxFingers) 根手指", value: $engine.maxFingers, in: 1...10)
                     HStack {

@@ -39,6 +39,11 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     @Published var touchEnter: Float = 0.015
     @Published var touchExit: Float = 0.035
     @Published var sendEnabled: Bool = true
+    @Published var useFrontCamera: Bool = false {
+        didSet { if useFrontCamera != oldValue { restartSession() } }
+    }
+    @Published var highPrecision: Bool = true
+    private var currentFront = false
 
     let session = ARSession()
     weak var arView: ARSCNView?
@@ -119,7 +124,9 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         if abs(nativeZoom - clamped) > 0.001 {
             DispatchQueue.main.async { self.nativeZoom = clamped }
         }
-        guard let dev = AVCaptureDevice.default(for: .video) else { return }
+        let dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: currentFront ? .front : .back)
+            ?? AVCaptureDevice.default(for: .video)
+        guard let dev = dev else { return }
         do {
             try dev.lockForConfiguration()
             let maxZ = min(3.0, dev.activeFormat.videoMaxZoomFactor)
@@ -133,17 +140,48 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     // MARK: - 会话
 
     func start() {
+        session.delegate = self
+        if useFrontCamera {
+            guard ARFaceTrackingConfiguration.isSupported else {
+                status = "这台设备没有原深感（前置）摄像头"
+                useFrontCamera = false
+                return
+            }
+            currentFront = true
+            let config = ARFaceTrackingConfiguration()
+            if ARFaceTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+                config.frameSemantics = [.sceneDepth]
+            }
+            session.run(config, options: [.resetTracking, .removeExistingAnchors])
+            // 切摄像头后原标定无效
+            cornerWorld = []
+            calibProgress = 0
+            calibrated = false
+            clearPlanePreview()
+            status = "前置原深感高精度模式（需人脸在画面里）→ 点「标定屏幕」重新点四角"
+            setNativeZoom(camZoom)
+            return
+        }
         guard ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) else {
             status = "这台设备不支持 LiDAR 深度（需要 Pro 机型）"
             return
         }
+        currentFront = false
         let config = ARWorldTrackingConfiguration()
         config.frameSemantics = [.sceneDepth]
         config.planeDetection = [.vertical, .horizontal]
         config.worldAlignment = .gravity
-        session.delegate = self
         session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        cornerWorld = []
+        calibProgress = 0
+        calibrated = false
+        clearPlanePreview()
         setNativeZoom(camZoom)
+    }
+
+    func restartSession() {
+        session.pause()
+        start()
     }
 
     // MARK: - 标定
@@ -527,7 +565,13 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             lastFpsTime = now
         }
         if calibrated { refreshCornerViews() }
-        guard let depth = frame.sceneDepth else { return }
+        let depth: ARDepthData?
+        if highPrecision {
+            depth = frame.smoothedSceneDepth ?? frame.sceneDepth
+        } else {
+            depth = frame.sceneDepth ?? frame.smoothedSceneDepth
+        }
+        guard let depth = depth else { return }
         updateDepthPreview(depth)
         guard calibrated, sendEnabled else { return }
         if processing { return }
@@ -542,7 +586,9 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     private func processHands(frame: ARFrame, depth: ARDepthData, pixelBuffer: CVPixelBuffer) {
         let request = VNDetectHumanHandPoseRequest()
         request.maximumHandCount = 2
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right, options: [:])
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer,
+                                            orientation: currentFront ? .leftMirrored : .right,
+                                            options: [:])
         do {
             try handler.perform([request])
         } catch {
