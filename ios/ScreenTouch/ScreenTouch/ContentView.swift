@@ -97,6 +97,15 @@ struct ContentView: View {
                     .background(.black.opacity(0.6))
                     .clipShape(Capsule())
 
+                    if engine.calibrated && !engine.debugInfo.isEmpty {
+                        Text(engine.debugInfo)
+                            .font(.caption2)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(.black.opacity(0.55))
+                            .foregroundStyle(.yellow)
+                            .clipShape(Capsule())
+                    }
+
                     if engine.calibProgress > 0 && !engine.calibrated {
                         Text("标定 \(engine.calibProgress)/4")
                             .font(.caption)
@@ -206,11 +215,11 @@ struct SettingsView: View {
                     Stepper("最多同时 \(engine.maxFingers) 根手指", value: $engine.maxFingers, in: 1...10)
                     HStack {
                         Text(String(format: "碰到阈值 %.0f mm", engine.touchEnter * 1000))
-                        Slider(value: $engine.touchEnter, in: 0.005...0.05, step: 0.001)
+                        Slider(value: $engine.touchEnter, in: 0.005...0.12, step: 0.001)
                     }
                     HStack {
                         Text(String(format: "离开阈值 %.0f mm", engine.touchExit * 1000))
-                        Slider(value: $engine.touchExit, in: 0.01...0.08, step: 0.001)
+                        Slider(value: $engine.touchExit, in: 0.01...0.20, step: 0.001)
                     }
                 }
                 Section {

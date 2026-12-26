@@ -27,6 +27,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     @Published var adjustMode: Bool = false
     @Published var fingers: [TouchFinger] = []
     @Published var candidateViews: [CGPoint] = []
+    @Published var debugInfo: String = ""
     @Published var cornerViews: [CGPoint] = []
     @Published var fps: Double = 0
     @Published var depthImage: UIImage?
@@ -731,6 +732,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         let tips: [VNHumanHandPoseObservation.JointName] = [.indexTip, .middleTip, .ringTip, .littleTip, .thumbTip]
         var candidates: [(key: String, world: simd_float3)] = []
         var debugPts: [CGPoint] = []
+        var minDist: Float = .greatestFiniteMagnitude
         for (hi, obs) in results.enumerated() {
             guard let pts = try? obs.recognizedPoints(.all) else { continue }
             for (ti, tip) in tips.enumerated() {
@@ -741,10 +743,16 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
                 let ny = 1 - vx
                 guard let w = worldPoint(frame: frame, depth: depth, imageNormX: nx, imageNormY: ny) else { continue }
                 candidates.append((key: "\(hi):\(ti)", world: w))
+                let dd = abs(simd_dot(w - planeOrigin, planeN))
+                if dd < minDist { minDist = dd }
                 if let vp = projectToView(w, frame: frame, viewSize: size) { debugPts.append(vp) }
             }
         }
-        DispatchQueue.main.async { self.candidateViews = debugPts }
+        let dbg = candidates.isEmpty ? "未检测到手" : String(format: "指尖距平面 %.1f cm（阈值 %.1f cm）", minDist * 100, enterDebug())
+        DispatchQueue.main.async {
+            self.candidateViews = debugPts
+            self.debugInfo = dbg
+        }
 
         let enter = touchEnter, exit = touchExit
         let maxF = maxFingers
@@ -804,6 +812,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         downFingers = newDown
         emit(fingers: out)
     }
+
+    private func enterDebug() -> Float { touchEnter * 100 > 0 ? touchEnter : 0.015 }
 
     private func emit(fingers: [TouchFinger]) {
         DispatchQueue.main.async {
