@@ -24,18 +24,7 @@ else:
 MAX_FINGERS = 10
 
 
-class WinTouchInjector:
-    """Windows 原生触摸注入（InjectTouchInput），系统看到的是真触屏。"""
-
-    PT_TOUCH = 0x00000002
-    TOUCH_MASK = 0x1 | 0x2 | 0x4  # contactarea | orientation | pressure
-    FLAG_INRANGE = 0x2
-    FLAG_INCONTACT = 0x4
-    FLAG_DOWN = 0x10000
-    FLAG_UPDATE = 0x20000
-    FLAG_UP = 0x40000
-    FLAG_PRIMARY = 0x2000
-
+if sys.platform == "win32":
     class POINTER_INFO(ctypes.Structure):
         _fields_ = [
             ("pointerType", wintypes.DWORD),
@@ -67,6 +56,19 @@ class WinTouchInjector:
             ("pressure", wintypes.UINT),
         ]
 
+
+class WinTouchInjector:
+    """Windows 原生触摸注入（InjectTouchInput），系统看到的是真触屏。"""
+
+    PT_TOUCH = 0x00000002
+    TOUCH_MASK = 0x1 | 0x2 | 0x4  # contactarea | orientation | pressure
+    FLAG_INRANGE = 0x2
+    FLAG_INCONTACT = 0x4
+    FLAG_DOWN = 0x10000
+    FLAG_UPDATE = 0x20000
+    FLAG_UP = 0x40000
+    FLAG_PRIMARY = 0x2000
+
     def __init__(self, width, height, name="ScreenTouch"):
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -81,7 +83,7 @@ class WinTouchInjector:
             raise OSError("InitializeTouchInjection 失败（可能已用满？）")
 
     def _make(self, pid: int, x: int, y: int, flags: int):
-        ti = self.POINTER_TOUCH_INFO()
+        ti = POINTER_TOUCH_INFO()
         ti.pointerInfo.pointerType = self.PT_TOUCH
         ti.pointerInfo.pointerId = pid
         ti.pointerInfo.pointerFlags = flags
@@ -121,7 +123,7 @@ class WinTouchInjector:
         self.active = new_active
         self.down_seen &= seen
         if batch:
-            arr = (self.POINTER_TOUCH_INFO * len(batch))(*batch)
+            arr = (POINTER_TOUCH_INFO * len(batch))(*batch)
             self.user32.InjectTouchInput(len(batch), arr)
 
     def release_all(self):
@@ -129,7 +131,7 @@ class WinTouchInjector:
         self.active.clear()
         self.down_seen.clear()
         if batch:
-            arr = (self.POINTER_TOUCH_INFO * len(batch))(*batch)
+            arr = (POINTER_TOUCH_INFO * len(batch))(*batch)
             self.user32.InjectTouchInput(len(batch), arr)
 
 
@@ -231,14 +233,67 @@ class TouchInjector:
         self.dev.syn()
 
 
+def local_ips():
+    """返回本机常见的局域网 IPv4 地址列表。"""
+    ips = []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ips.append(s.getsockname()[0])
+        s.close()
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and ip not in ips:
+                ips.append(ip)
+    except Exception:
+        pass
+    return ips
+
+
+def print_banner(port, width, height):
+    ips = local_ips()
+    line = "=" * 46
+    print(line)
+    print("  ScreenTouch Server  (手机 = 摄像头+LiDAR，电脑 = 触屏)")
+    print(line)
+    if ips:
+        print("  本机 IP（手机「设置」里填这个）:")
+        for ip in ips:
+            print(f"      {ip}")
+            print(f"      端口 {port}   （IP + 端口 = {ip}:{port}）")
+    else:
+        print("  没拿到本机 IP，先在命令行运行 ipconfig / ip addr 看一下")
+    print(f"  屏幕分辨率: {width} x {height}")
+    print(f"  监听: 0.0.0.0:{port} (UDP)")
+    print(line)
+    print("  用法: 手机点「标定屏幕」→ 依次点屏幕四角 → 手指碰到屏幕就触发触摸")
+    print("  按 Ctrl+C 退出")
+    print(line, flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--width", type=int, default=2880)
-    ap.add_argument("--height", type=int, default=1800)
+    ap.add_argument("--width", type=int, default=None)
+    ap.add_argument("--height", type=int, default=None)
+    ap.add_argument("--no-pause", action="store_true", help="出错退出时不暂停")
     ap.add_argument("--port", type=int, default=5055)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
+
+    if args.width is None or args.height is None:
+        if sys.platform == "win32":
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            args.width = args.width or ctypes.windll.user32.GetSystemMetrics(0)
+            args.height = args.height or ctypes.windll.user32.GetSystemMetrics(1)
+        else:
+            args.width = args.width or 2880
+            args.height = args.height or 1800
+
+    print_banner(args.port, args.width, args.height)
 
     if sys.platform == "win32":
         inj = WinTouchInjector(args.width, args.height)
@@ -281,4 +336,14 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        if sys.platform == "win32" and "--no-pause" not in sys.argv:
+            try:
+                input("\n出错了，按回车退出...")
+            except Exception:
+                pass
+        sys.exit(1)
