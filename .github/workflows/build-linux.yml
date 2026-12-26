@@ -1,0 +1,40 @@
+name: Build Linux Binary
+
+on:
+  push:
+    branches: [screentouch]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pyinstaller + evdev
+        run: pip install pyinstaller evdev
+
+      - name: Build binary
+        run: pyinstaller --onefile --name ScreenTouchServer server/screen_touch_server.py
+
+      - name: Package
+        run: |
+          tar -czf ScreenTouchServer-linux-x86_64.tar.gz -C dist ScreenTouchServer
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScreenTouchServer-linux
+          path: ScreenTouchServer-linux-x86_64.tar.gz
+
+      - name: Publish to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view latest >/dev/null 2>&1 || gh release create latest --title "最新构建" --notes "自动构建（IPA + EXE + Linux）"
+          gh release upload latest ScreenTouchServer-linux-x86_64.tar.gz --clobber
