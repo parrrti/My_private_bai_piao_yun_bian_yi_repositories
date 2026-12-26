@@ -353,8 +353,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             }
         }
         // 2) 退路：深度反投影
-        if world == nil, let depth = frame.sceneDepth {
-            world = depthPoint(frame: frame, depth: depth, viewPoint: viewPoint, viewSize: size)
+        if world == nil, let dm = depthMapFor(frame) {
+            world = depthPoint(frame: frame, depthMap: dm, viewPoint: viewPoint, viewSize: size)
         }
         guard let p = world else {
             status = "这个点没测到深度（太暗/反光），挪一下再点"
@@ -556,7 +556,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     /// 检测电脑全屏显示的 4 个白色标定方块（服务端 --pattern 模式）
-    private func detectPatternMarkers(frame: ARFrame, depth: ARDepthData) -> [simd_float3]? {
+    private func detectPatternMarkers(frame: ARFrame, depthMap: CVPixelBuffer) -> [simd_float3]? {
         let req = VNDetectRectanglesRequest()
         req.maximumObservations = 12
         req.minimumSize = 0.008
@@ -582,7 +582,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             // Vision 归一化（竖屏，左下原点）→ 相机图像（横屏，左上原点，变焦后）
             let nx = 1 - vy
             let ny = 1 - vx
-            guard let wpt = worldPoint(frame: frame, depth: depth, imageNormX: nx, imageNormY: ny) else { continue }
+            guard let wpt = worldPoint(frame: frame, depthMap: depthMap, imageNormX: nx, imageNormY: ny) else { continue }
             items.append(Item(vx: vx, vy: vy, world: wpt, area: area))
         }
         guard items.count >= 4 else { return nil }
@@ -608,11 +608,9 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     /// 自动检测画面里的矩形（电脑屏幕）并定位
     func autoLocate() {
         guard let frame = lastFrame else { status = "相机还没就绪"; return }
-        let depth: ARDepthData?
-        if highPrecision { depth = frame.smoothedSceneDepth ?? frame.sceneDepth } else { depth = frame.sceneDepth ?? frame.smoothedSceneDepth }
-        guard let depth = depth else { status = "没有深度数据"; return }
+        guard let depthMap = depthMapFor(frame) else { status = "没有深度数据（前置需人脸在画面里/原深感支持）"; return }
         // 优先：检测电脑屏幕上的 4 个白色标定方块（服务端 --pattern）
-        if let m = detectPatternMarkers(frame: frame, depth: depth) {
+        if let m = detectPatternMarkers(frame: frame, depthMap: depthMap) {
             let tl = m[0], tr = m[1], bl = m[2], br = m[3]
             let u = (tr - tl) / 0.8
             let v = (bl - tl) / 0.8
@@ -674,7 +672,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             let vx = Float(p.x), vy = Float(p.y)
             let nx = 1 - vy
             let ny = 1 - vx
-            if let w = worldPoint(frame: frame, depth: depth, imageNormX: nx, imageNormY: ny) {
+            if let w = worldPoint(frame: frame, depthMap: depthMap, imageNormX: nx, imageNormY: ny) {
                 world.append(w)
             }
         }
@@ -796,14 +794,14 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     /// 视图点击点 + 深度 → 世界坐标（标定退路）
-    private func depthPoint(frame: ARFrame, depth: ARDepthData, viewPoint: CGPoint, viewSize size: CGSize) -> simd_float3? {
+    private func depthPoint(frame: ARFrame, depthMap: CVPixelBuffer, viewPoint: CGPoint, viewSize size: CGSize) -> simd_float3? {
         let frameData = frame
         let t = frameData.displayTransform(for: .portrait, viewportSize: size).inverted()
         let norm = viewPoint.applying(t)
         guard norm.x.isFinite, norm.y.isFinite else { return nil }
         // 用射线方向在深度图上取深度
         let nx = Float(norm.x), ny = Float(norm.y)
-        guard let d = sampleDepth(depth: depth, camNormX: nx, camNormY: ny) else { return nil }
+        guard let d = sampleDepth(depthMap: depthMap, camNormX: nx, camNormY: ny) else { return nil }
         let res = frame.camera.imageResolution
         let px = nx * Float(res.width)
         let py = ny * Float(res.height)
@@ -893,8 +891,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     // MARK: - 深度采样 / 反投影
 
     /// 输入：相机图像（变焦后）归一化坐标；返回深度图（1x 全视场）上的深度值
-    private func sampleDepth(depth: ARDepthData, camNormX nx: Float, camNormY ny: Float) -> Float? {
-        let buf = depth.depthMap
+    private func sampleDepth(depthMap: CVPixelBuffer, camNormX nx: Float, camNormY ny: Float) -> Float? {
+        let buf = depthMap
         CVPixelBufferLockBaseAddress(buf, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
         let w = CVPixelBufferGetWidth(buf)
@@ -925,8 +923,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     /// 相机图像归一化坐标（变焦后，landscape 左上原点）→ 世界坐标
-    private func worldPoint(frame: ARFrame, depth: ARDepthData, imageNormX nx: Float, imageNormY ny: Float) -> simd_float3? {
-        guard let d = sampleDepth(depth: depth, camNormX: nx, camNormY: ny) else { return nil }
+    private func worldPoint(frame: ARFrame, depthMap: CVPixelBuffer, imageNormX nx: Float, imageNormY ny: Float) -> simd_float3? {
+        guard let d = sampleDepth(depthMap: depthMap, camNormX: nx, camNormY: ny) else { return nil }
         let res = frame.camera.imageResolution
         let px = nx * Float(res.width)
         let py = ny * Float(res.height)
@@ -940,11 +938,11 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
 
     // MARK: - 深度预览图
 
-    private func updateDepthPreview(_ depth: ARDepthData) {
+    private func updateDepthPreview(_ depthMap: CVPixelBuffer) {
         let now = Date()
         guard now.timeIntervalSince(lastDepthPreview) > 0.25 else { return }
         lastDepthPreview = now
-        let buf = depth.depthMap
+        let buf = depthMap
         CVPixelBufferLockBaseAddress(buf, .readOnly)
         let w = CVPixelBufferGetWidth(buf)
         let h = CVPixelBufferGetHeight(buf)
@@ -977,6 +975,19 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         DispatchQueue.main.async { self.depthImage = img }
     }
 
+    /// 取当前帧深度图：后置 LiDAR 用 sceneDepth/smoothed，前置原深感用 capturedDepthData 兜底
+    private func depthMapFor(_ frame: ARFrame) -> CVPixelBuffer? {
+        if highPrecision, let d = frame.smoothedSceneDepth ?? frame.sceneDepth { return d.depthMap }
+        if let d = frame.sceneDepth ?? frame.smoothedSceneDepth { return d.depthMap }
+        if let cd = frame.capturedDepthData {
+            if let conv = cd.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32) {
+                return conv.depthDataMap
+            }
+            return cd.depthDataMap
+        }
+        return nil
+    }
+
     // MARK: - 帧回调
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
@@ -991,25 +1002,19 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             DispatchQueue.main.async { self.fps = f }
         }
         if calibrated { refreshCornerViews() }
-        let depth: ARDepthData?
-        if highPrecision {
-            depth = frame.smoothedSceneDepth ?? frame.sceneDepth
-        } else {
-            depth = frame.sceneDepth ?? frame.smoothedSceneDepth
-        }
-        guard let depth = depth else { return }
-        updateDepthPreview(depth)
+        guard let depthMap = depthMapFor(frame) else { return }
+        updateDepthPreview(depthMap)
         guard calibrated, sendEnabled else { return }
         if processing { return }
         processing = true
         let pixelBuffer = frame.capturedImage
         visionQueue.async { [weak self] in
             defer { self?.processing = false }
-            self?.processHands(frame: frame, depth: depth, pixelBuffer: pixelBuffer)
+            self?.processHands(frame: frame, depthMap: depthMap, pixelBuffer: pixelBuffer)
         }
     }
 
-    private func processHands(frame: ARFrame, depth: ARDepthData, pixelBuffer: CVPixelBuffer) {
+    private func processHands(frame: ARFrame, depthMap: CVPixelBuffer, pixelBuffer: CVPixelBuffer) {
         let request = VNDetectHumanHandPoseRequest()
         request.maximumHandCount = 2
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer,
@@ -1035,7 +1040,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
                 let vx = Float(p.location.x), vy = Float(p.location.y)
                 let nx = 1 - vy
                 let ny = 1 - vx
-                guard let w = worldPoint(frame: frame, depth: depth, imageNormX: nx, imageNormY: ny) else { continue }
+                guard let w = worldPoint(frame: frame, depthMap: depthMap, imageNormX: nx, imageNormY: ny) else { continue }
                 let dd = abs(simd_dot(w - planeOrigin, planeN))
                 if dd < minDist { minDist = dd }
                 candMap["\(hi):\(ti)"] = Cand(world: w, dist: dd)
