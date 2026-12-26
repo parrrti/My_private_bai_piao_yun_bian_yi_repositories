@@ -143,7 +143,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         if let view = arView {
             let alignments: [ARRaycastQuery.TargetAlignment] = [.vertical, .any]
             for al in alignments {
-                if let q = session.raycastQuery(from: unzoom, allowing: .estimatedPlane, alignment: al),
+                if let q = view.raycastQuery(from: unzoom, allowing: .estimatedPlane, alignment: al),
                    let hit = session.raycast(q).first {
                     let t = hit.worldTransform
                     world = simd_float3(t.columns.3.x, t.columns.3.y, t.columns.3.z)
