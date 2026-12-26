@@ -14,6 +14,20 @@ struct ContentView: View {
                     .ignoresSafeArea()
                     .allowsHitTesting(!engine.adjustMode)
 
+                // 调位置：拖动画面 = 移动已选中的角（点手柄选中）
+                if engine.adjustMode && engine.selectedCorner != nil {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 1, coordinateSpace: .named("screen"))
+                                .onChanged { v in
+                                    if let sel = engine.selectedCorner {
+                                        engine.dragCorner(sel, to: v.location)
+                                    }
+                                }
+                        )
+                }
+
                 // 指尖检测调试点（所有检测到的手指尖）
                 ForEach(Array(engine.candidateViews.enumerated()), id: \.offset) { _, p in
                     Circle()
@@ -44,13 +58,6 @@ struct ContentView: View {
                             .contentShape(Circle())
                             .position(engine.cornerViews[i])
                             .onTapGesture { engine.selectCorner(i) }
-                            .highPriorityGesture(
-                                DragGesture(minimumDistance: 0, coordinateSpace: .named("screen"))
-                                    .onChanged { v in
-                                        engine.selectCorner(i)
-                                        engine.dragCorner(i, to: v.location)
-                                    }
-                            )
                     }
                 }
 
@@ -124,7 +131,7 @@ struct ContentView: View {
                     Spacer()
 
                     if engine.adjustMode && engine.selectedCorner == nil && engine.calibrated {
-                        Text("点橙色圆角选中（变红），再拖拉或点下方 ± 偏移")
+                        Text("先点橙色手柄选中（变红），再拖画面移动，或用下方 ± 偏移")
                             .font(.caption2)
                             .padding(6)
                             .background(.black.opacity(0.65))
@@ -135,7 +142,7 @@ struct ContentView: View {
                     // 选中角的 XYZ 偏移微调
                     if engine.adjustMode, let sel = engine.selectedCorner, sel < engine.nudgeOffsets.count {
                         VStack(spacing: 4) {
-                            Text("角 \(sel + 1) 偏移微调").font(.caption2).foregroundStyle(.white)
+                            Text("已选 角\(sel + 1) · 偏移微调").font(.caption2.bold()).foregroundStyle(.yellow)
                             ForEach(0..<3, id: \.self) { axis in
                                 HStack(spacing: 6) {
                                     Text(["X", "Y", "Z"][axis]).font(.caption.bold()).foregroundStyle(.white).frame(width: 16)
