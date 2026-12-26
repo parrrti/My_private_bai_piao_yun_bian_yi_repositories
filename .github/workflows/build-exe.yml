@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -28,3 +30,11 @@ jobs:
         with:
           name: ScreenTouchServer-exe
           path: dist/ScreenTouchServer.exe
+
+      - name: Publish to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view latest 2>$null; if ($LASTEXITCODE -ne 0) { gh release create latest --title "最新构建" --notes "自动构建（IPA + EXE）" }
+          gh release upload latest dist/ScreenTouchServer.exe --clobber
+        shell: pwsh
