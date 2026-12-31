@@ -199,7 +199,7 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
                     let p = frontUnproject(nx: nx, ny: ny, d: d)
                     let px = row.advanced(by: gx * 4).assumingMemoryBound(to: UInt8.self)
                     let r = UInt32(px[2]), g = UInt32(px[1]), b = UInt32(px[0])
-                    let color = (r << 16) | (g << 8) | b
+                    var color = (r << 16) | (g << 8) | b
                     var x = p.x, y = p.y, z = p.z
                     withUnsafeBytes(of: &x) { raw.append(contentsOf: $0) }
                     withUnsafeBytes(of: &y) { raw.append(contentsOf: $0) }
