@@ -130,6 +130,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     var frontMarkerD0: Float = 0
     var frontMarkerTouchFrames = 0
     @Published var frontCornerPrompt: String = ""
+    var lastCloudSent: TimeInterval = 0
+    var cloudFrameId = 0
     @Published var frontZoneDepth: Float = 0.02 {
         didSet { if !initializing { UserDefaults.standard.set(frontZoneDepth, forKey: "frontZoneDepth") } }
     }
@@ -226,8 +228,25 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         }
         udp.onReceive = { [weak self] data in
             guard let self = self else { return }
-            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let t = obj["ack"] as? Double {
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            if obj["cmd"] as? String == "screen",
+               let arr = obj["corners"] as? [[Double]], arr.count == 4 {
+                var cs: [simd_float3] = []
+                for a in arr where a.count >= 3 {
+                    cs.append(simd_float3(Float(a[0]), Float(a[1]), Float(a[2])))
+                }
+                if cs.count == 4 {
+                    DispatchQueue.main.async {
+                        self.cornerWorld = cs
+                        self.adjustBase = cs
+                        self.frontJointActive = false
+                        self.finishCalibration()
+                        self.status = "电脑已选定屏幕四角，已同步锁定"
+                    }
+                }
+                return
+            }
+            if let t = obj["ack"] as? Double {
                 let now = Date().timeIntervalSince1970 * 1000
                 let rtt = max(0, now - t)
                 DispatchQueue.main.async {
@@ -368,7 +387,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
 
     func beginCalibration() {
         if useFrontCamera {
-            if frontJointActive { cancelJointCalibration() } else { startJointCalibration() }
+            status = "手机正在持续发送点云：电脑浏览器打开 http://<电脑IP>:8766 点选屏幕四角"
             return
         }
         if useFrontCamera && !frontRunning { startFrontCV() }

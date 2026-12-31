@@ -109,7 +109,7 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.capSession.startRunning()
         }
-        status = "前置深度触控：手机放屏幕侧面固定，点「联合标定」自动识别屏幕"
+        status = "前置点云模式：手机固定对准屏幕，电脑浏览器打开 http://<电脑IP>:8766 点选屏幕四角"
         if touchEnter < 0.002 || touchEnter > 0.05 { touchEnter = 0.005 }
         if touchExit < touchEnter { touchExit = touchEnter * 2 }
     }
@@ -139,22 +139,102 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
                               didOutput sampleBuffer: CMSampleBuffer,
                               from connection: AVCaptureConnection) {
         guard frontRunning else { return }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let now = CACurrentMediaTime()
         if frontJointActive {
-            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-                  let depth = frontDepthMap else { return }
-            let now = CACurrentMediaTime()
+            guard let depth = frontDepthMap else { return }
             if now - frontJointLastTry >= 0.08 {
                 frontJointLastTry = now
                 processGuidedCorner(pixelBuffer: pixelBuffer, depthMap: depth, now: now)
             }
             return
         }
-        guard calibrated, sendEnabled else { return }
         guard let depth = frontDepthMap else { return }
+        // 持续给电脑发带颜色的点云（约每 1.2 秒一帧），电脑网页里点选屏幕四角
+        if now - lastCloudSent >= 1.2 {
+            lastCloudSent = now
+            sendPointCloud(pixelBuffer: pixelBuffer, depthMap: depth)
+        }
+        guard calibrated, sendEnabled else { return }
         if frontProcessing { return }
         frontProcessing = true
         processFrontDepthTouches(depthMap: depth)
         frontProcessing = false
+    }
+
+    /// 采集彩色+深度点云，16 字节/点 (x,y,z Float32 + RGB UInt32)，分片 UDP 发给电脑
+    func sendPointCloud(pixelBuffer: CVPixelBuffer, depthMap: CVPixelBuffer) {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        defer {
+            CVPixelBufferUnlockBaseAddress(depthMap, .readOnly)
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+        }
+        let vw = CVPixelBufferGetWidth(pixelBuffer)
+        let vh = CVPixelBufferGetHeight(pixelBuffer)
+        let dw = CVPixelBufferGetWidth(depthMap)
+        let dh = CVPixelBufferGetHeight(depthMap)
+        guard let vbase = CVPixelBufferGetBaseAddress(pixelBuffer),
+              let dbase = CVPixelBufferGetBaseAddress(depthMap) else { return }
+        if frontSize == .zero { frontSize = CGSize(width: dw, height: dh) }
+        if frontIntrinsics.cx == 0 { frontSetupIntrinsics(width: dw, height: dh) }
+        let vbpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let dbpr = CVPixelBufferGetBytesPerRow(depthMap)
+        var raw = Data()
+        raw.reserveCapacity(16 * 3000)
+        let step = max(6, min(vw, vh) / 55)
+        var gy = step / 2
+        var count = 0
+        while gy < vh && count < 3200 {
+            let row = vbase.advanced(by: gy * vbpr)
+            var gx = step / 2
+            while gx < vw && count < 3200 {
+                let nx = (Float(gx) + 0.5) / Float(vw)
+                let ny = (Float(gy) + 0.5) / Float(vh)
+                let dx = min(dw - 1, Int(nx * Float(dw)))
+                let dy = min(dh - 1, Int(ny * Float(dh)))
+                let dp = dbase.advanced(by: dy * dbpr + dx * 4).assumingMemoryBound(to: Float32.self)
+                let d = dp.pointee
+                if d.isFinite && d > 0.08 && d < 3.0 {
+                    let p = frontUnproject(nx: nx, ny: ny, d: d)
+                    let px = row.advanced(by: gx * 4).assumingMemoryBound(to: UInt8.self)
+                    let r = UInt32(px[2]), g = UInt32(px[1]), b = UInt32(px[0])
+                    let color = (r << 16) | (g << 8) | b
+                    var x = p.x, y = p.y, z = p.z
+                    withUnsafeBytes(of: &x) { raw.append(contentsOf: $0) }
+                    withUnsafeBytes(of: &y) { raw.append(contentsOf: $0) }
+                    withUnsafeBytes(of: &z) { raw.append(contentsOf: $0) }
+                    withUnsafeBytes(of: &color) { raw.append(contentsOf: $0) }
+                    count += 1
+                }
+                gx += step
+            }
+            gy += step
+        }
+        guard count > 10 else { return }
+        cloudFrameId = (cloudFrameId + 1) % 100000
+        let fid = cloudFrameId
+        let chunkSize = 640
+        let total = (raw.count + chunkSize - 1) / chunkSize
+        let ts = Int(Date().timeIntervalSince1970 * 1000)
+        raw.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+            for i in 0..<total {
+                let start = i * chunkSize
+                let end = min(raw.count, start + chunkSize)
+                let part = Data(buf[start..<end])
+                let payload: [String: Any] = [
+                    "t": ts,
+                    "cmd": "cloud",
+                    "id": fid,
+                    "seq": i,
+                    "total": total,
+                    "data": part.base64EncodedString()
+                ]
+                if let jd = try? JSONSerialization.data(withJSONObject: payload) {
+                    udp.send(jd, host: host, port: UInt16(port))
+                }
+            }
+        }
     }
 
     // MARK: - 前置「类红外触控」：只看深度，不检测手指

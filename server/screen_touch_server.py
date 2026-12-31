@@ -8,11 +8,15 @@ x/y 为相对屏幕左上角的归一化坐标（0..1）。
 用法：python3 screen_touch_server.py --width 2880 --height 1800 --port 5055
 """
 import argparse
+import base64
 import json
+import struct
 import os
 import socket
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import sys
 
@@ -462,6 +466,162 @@ def print_banner(port, width, height):
     print(line, flush=True)
 
 
+# ============ 点云建模 + 电脑端选屏幕 ============
+CLOUD_LOCK = threading.Lock()
+CLOUD = {"pts": []}          # 最新点云 [[x,y,z,r,g,b], ...]
+CLOUD_CHUNKS = {}            # 帧 id -> {seq: bytes}
+PEER = {"addr": None}
+VIEWER_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><title>ScreenTouch 点云选屏幕</title>
+<style>body{margin:0;background:#111;color:#ddd;font:14px sans-serif;overflow:hidden}
+#c{display:block;width:100vw;height:100vh}
+#hud{position:fixed;left:12px;top:10px;background:#000a;padding:10px 14px;border-radius:8px;line-height:1.6}
+button{font-size:14px;padding:6px 14px;margin-right:8px;border-radius:6px;border:0;background:#2a7;color:#fff;cursor:pointer}
+button:disabled{background:#555} .corner{color:#ff0}</style></head><body>
+<canvas id="c"></canvas>
+<div id="hud"><b>点云选屏幕</b><br>拖动旋转 · 滚轮缩放 · 依次点击屏幕四角：<span class="corner">1左上 → 2右上 → 3左下 → 4右下</span><br>
+已选 <span id="n">0</span>/4 <button id="undo">撤销</button><button id="ok" disabled>确认屏幕四角</button><br><span id="st"></span></div>
+<script>
+let pts=[],sel=[],yaw=0.6,pitch=-0.4,dist=0,center=[0,0,0];
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+function resize(){cv.width=innerWidth*devicePixelRatio;cv.height=innerHeight*devicePixelRatio;ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);}
+addEventListener('resize',resize);resize();
+function fit(){if(!pts.length)return;let cx=0,cy=0,cz=0;for(const p of pts){cx+=p[0];cy+=p[1];cz+=p[2];}
+ cx/=pts.length;cy/=pts.length;cz/=pts.length;center=[cx,cy,cz];let m=0;for(const p of pts){const d=Math.hypot(p[0]-cx,p[1]-cy,p[2]-cz);if(d>m)m=d;}dist=m*2.6+0.1;}
+function rot(p){let x=p[0]-center[0],y=p[1]-center[1],z=p[2]-center[2];
+ const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
+ let x1=cy*x+sy*z, z1=-sy*x+cy*z; let y1=cp*y-sp*z1, z2=sp*y+cp*z1; return [x1,y1,z2];}
+function project(p){const r=rot(p);const f=Math.min(cv.width,cv.height)/devicePixelRatio*0.9;
+ if(r[2]<=0.02)return null;return [innerWidth/2+f*r[0]/r[2]*0.5+0, innerHeight/2-f*r[1]/r[2]*0.5+0, r[2]];}
+Wait;let W,H;
+function draw(){W=innerWidth;H=innerHeight;ctx.fillStyle='#111';ctx.fillRect(0,0,W,H);
+ const f=Math.min(W,H)*0.9; const off=[];
+ for(const p of pts){const r=rot(p);if(r[2]<=0.02)continue;const sc=dist/r[2];const sx=W/2+f*r[0]*sc/r[2]*0? 0:0;off.push(p);}
+ // simple perspective
+ ctx.clearRect(0,0,W,H);ctx.fillStyle='#111';ctx.fillRect(0,0,W,H);
+ const zs=[];for(const p of pts){const r=rot(p);if(r[2]<=0.02)continue;const s=f/dist;zs.push([W/2+s*r[0],H/2-s*r[1],r[2],p[3]<<16|p[4]<<8|p[5]]);}
+ zs.sort((a,b)=>b[2]-a[2]);
+ for(const q of zs){ctx.fillStyle='#'+q[3].toString(16).padStart(6,'0');ctx.fillRect(q[0]-1.2,q[1]-1.2,2.4,2.4);}
+ for(let i=0;i<sel.length;i++){const r=rot(sel[i]);if(r[2]<=0.02)continue;const s=f/dist;const x=W/2+s*r[0],y=H/2-s*r[1];
+  ctx.beginPath();ctx.arc(x,y,8,0,7);ctx.fillStyle='#ff0';ctx.fill();ctx.fillStyle='#000';ctx.font='bold 12px sans-serif';ctx.fillText(String(i+1),x-4,y+4);}
+ let sx=50,sy=H-40;const axes=[[[1,0,0],'#f55','X'],[[0,1,0],'#5f5','Y'],[[0,0,1],'#55f','Z']];
+ for(const [a,col,nm] of axes){ctx.strokeStyle=col;ctx.beginPath();ctx.moveTo(sx,sy);ctx.lineTo(sx+a[0]*35,sy+a[1]*35);ctx.stroke();ctx.fillStyle=col;ctx.fillText(nm,sx+a[0]*42,sy+a[1]*42);}
+ requestAnimationFrame(draw);}
+function load(){fetch('/cloud').then(r=>r.json()).then(d=>{if(d.pts&&d.pts.length){pts=d.pts;if(!dist)fit();}}).catch(()=>{});}
+setInterval(load,1200);load();requestAnimationFrame(draw);
+let drag=false,lx=0,ly=0,moved=0;
+cv.onmousedown=e=>{drag=true;lx=e.clientX;ly=e.clientY;moved=0;};
+addEventListener('mouseup',()=>{drag=false;});
+cv.onmousemove=e=>{if(!drag)return;const dx=e.clientX-lx,dy=e.clientY-ly;lx=e.clientX;ly=e.clientY;moved+=Math.abs(dx)+Math.abs(dy);yaw+=dx*0.008;pitch=Math.max(-1.5,Math.min(1.5,pitch+dy*0.008));};
+cv.onwheel=e=>{e.preventDefault();dist*=e.deltaY>0?1.12:0.89;if(dist<0.1)dist=0.1;};
+cv.onclick=e=>{if(moved>6||!pts.length)return;const W=innerWidth,H=innerHeight,f=Math.min(W,H)*0.9,s=f/dist;
+ let best=null,bd=30;
+ for(const p of pts){const r=rot(p);if(r[2]<=0.02)continue;const x=W/2+s*r[0],y=H/2-s*r[1];const d=Math.hypot(x-e.clientX,y-e.clientY);if(d<bd){bd=d;best=p;}}
+ if(best&&sel.length<4){sel.push([best[0],best[1],best[2]]);update();}
+};
+function update(){document.getElementById('n').textContent=sel.length;document.getElementById('ok').disabled=sel.length!==4;}
+document.getElementById('undo').onclick=()=>{sel.pop();update();};
+document.getElementById('ok').onclick=()=>{if(sel.length!==4)return;document.getElementById('st').textContent='发送中…';
+ fetch('/select',{method:'POST',body:JSON.stringify({corners:sel})}).then(r=>r.text()).then(t=>{document.getElementById('st').textContent='已发送给手机：'+t;}).catch(e=>{document.getElementById('st').textContent='失败 '+e;});};
+</script></body></html>"""
+
+
+def make_viewer_handler(args):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, ctype, body):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path.startswith("/cloud"):
+                with CLOUD_LOCK:
+                    body = json.dumps({"pts": CLOUD["pts"]}, separators=(",", ":")).encode()
+                self._send(200, "application/json", body)
+            elif self.path.startswith("/"):
+                self._send(200, "text/html; charset=utf-8", VIEWER_HTML.encode("utf-8"))
+            else:
+                self._send(404, "text/plain", b"not found")
+
+        def do_POST(self):
+            if not self.path.startswith("/select"):
+                self._send(404, "text/plain", b"not found")
+                return
+            n = int(self.headers.get("Content-Length", "0"))
+            try:
+                req = json.loads(self.rfile.read(n).decode("utf-8"))
+                corners = req.get("corners", [])
+                if len(corners) != 4:
+                    raise ValueError("need 4 corners")
+                with CLOUD_LOCK:
+                    PEER_SAVE["corners"] = corners
+                addr = PEER.get("addr")
+                if addr is not None:
+                    msg = {"t": int(time.time() * 1000), "cmd": "screen", "corners": corners,
+                           "w": args.width, "h": args.height}
+                    UDP_SOCK["sock"].sendto(json.dumps(msg).encode(), addr)
+                    print("✓ 电脑已选定屏幕四角，已发给手机 " + addr[0], flush=True)
+                else:
+                    print("⚠ 电脑选了屏幕四角，但手机还没连上（先让手机前置模式发点云）", flush=True)
+                self._send(200, "text/plain", "ok")
+            except Exception as exc:
+                self._send(400, "text/plain", str(exc).encode())
+
+    return H
+
+
+PEER_SAVE = {}
+UDP_SOCK = {"sock": None}
+
+
+def start_viewer(args):
+    port = args.viewer_port
+    try:
+        srv = ThreadingHTTPServer(("0.0.0.0", port), make_viewer_handler(args))
+    except Exception as exc:
+        print(f"⚠ 点云选屏幕网页没启动（端口 {port}）：{exc}", flush=True)
+        return
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    ips = local_ips() or ["127.0.0.1"]
+    print(f"✓ 电脑端选屏幕网页: http://{ips[0]}:{port}/ （浏览器打开，在点云上点四角后确认）", flush=True)
+    print(f"  本机也可用: http://127.0.0.1:{port}/", flush=True)
+
+
+def handle_cloud_chunk(msg):
+    """手机分片发来的点云：重组后保存最新点云。"""
+    try:
+        fid = msg.get("id")
+        seq = int(msg.get("seq", 0))
+        total = int(msg.get("total", 1))
+        raw = base64.b64decode(msg.get("data", ""))
+    except Exception:
+        return
+    buf = CLOUD_CHUNKS.setdefault(fid, {"total": total, "parts": {}})
+    buf["parts"][seq] = raw
+    buf["total"] = total
+    if len(buf["parts"]) < total:
+        # 防止旧帧堆积
+        if len(CLOUD_CHUNKS) > 6:
+            for k in list(CLOUD_CHUNKS.keys()):
+                if k != fid:
+                    CLOUD_CHUNKS.pop(k, None)
+        return
+    data = b"".join(buf["parts"].get(i, b"") for i in range(total))
+    CLOUD_CHUNKS.pop(fid, None)
+    pts = []
+    for off in range(0, len(data) - 15, 16):
+        x, y, z, c = struct.unpack_from("<fffI", data, off)
+        pts.append([round(x, 4), round(y, 4), round(z, 4), (c >> 16) & 255, (c >> 8) & 255, c & 255])
+    if pts:
+        with CLOUD_LOCK:
+            CLOUD["pts"] = pts
+
+
 PATTERN_STOP = threading.Event()
 # corner: -1 = 全屏纯白（旧模式）；0..3 = 屏幕四角白块（左上/右上/左下/右下），引导用户用手点电脑屏幕
 PATTERN_STATE = {"on": False, "corner": -1}
@@ -697,6 +857,14 @@ def serve_loop(args, inj, sock):
             except Exception as exc:
                 print("bad packet:", exc, flush=True)
                 continue
+            PEER["addr"] = addr
+            if msg.get("cmd") == "cloud":
+                handle_cloud_chunk(msg)
+                try:
+                    sock.sendto(("{\"ack\":%s}" % msg.get("t", 0)).encode(), addr)
+                except Exception:
+                    pass
+                continue
             if msg.get("cmd") == "pattern":
                 on = bool(msg.get("on", True))
                 corner = int(msg.get("corner", -1))
@@ -752,6 +920,8 @@ def main():
     ap.add_argument("--no-pause", action="store_true", help="出错退出时不暂停")
     ap.add_argument("--mouse", action="store_true", help="兼容旧参数（现在默认就是鼠标注入）")
     ap.add_argument("--touch", action="store_true", help="Windows: 改用 InjectTouchInput 原生触摸注入（默认 SendInput 鼠标）")
+    ap.add_argument("--viewer-port", type=int, default=8766, help="点云选屏幕网页端口（默认 8766）")
+    ap.add_argument("--no-viewer", action="store_true", help="不启动点云选屏幕网页")
     ap.add_argument("--pattern", action="store_true", help="启动时全屏显示纯白标定画面（手机「联合标定」会自动开关，Esc 也可关）")
     ap.add_argument("--port", type=int, default=5055)
     ap.add_argument("--host", default="0.0.0.0")
@@ -789,6 +959,9 @@ def main():
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((args.host, args.port))
     sock.settimeout(1.0)
+    UDP_SOCK["sock"] = sock
+    if not getattr(args, "no_viewer", False):
+        start_viewer(args)
     print(f"listening on udp://{args.host}:{args.port} -> {args.width}x{args.height}", flush=True)
 
     if args.pattern:
