@@ -172,7 +172,7 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         // 相机在平面哪一侧
         let camSide: Float = simd_dot(-planeOrigin, planeN) >= 0 ? 1 : -1
         let enter = max(touchEnter, 0.0008)
-        let bandTop = enter + max(frontZoneDepth, 0.02)  // 检测区域：屏幕平面前 enter~enter+zone 厚度的空间
+        let bandTop = enter + max(frontZoneDepth, 0.002)  // 检测区域：屏幕平面前 enter~enter+zone 厚度的空间
         let uu = simd_dot(planeU, planeU), vv = simd_dot(planeV, planeV)
 
         CVPixelBufferLockBaseAddress(depthMap, .readOnly)

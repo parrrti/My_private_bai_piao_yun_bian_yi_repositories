@@ -130,7 +130,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     var frontMarkerD0: Float = 0
     var frontMarkerTouchFrames = 0
     @Published var frontCornerPrompt: String = ""
-    @Published var frontZoneDepth: Float = 0.15 {
+    @Published var frontZoneDepth: Float = 0.02 {
         didSet { if !initializing { UserDefaults.standard.set(frontZoneDepth, forKey: "frontZoneDepth") } }
     }
 
@@ -216,7 +216,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         if d.object(forKey: "screenW") != nil { screenW = d.integer(forKey: "screenW") }
         if d.object(forKey: "screenH") != nil { screenH = d.integer(forKey: "screenH") }
         if d.object(forKey: "frontZoneDepth") != nil { frontZoneDepth = Float(d.double(forKey: "frontZoneDepth")) }
-        if !(frontZoneDepth >= 0.02 && frontZoneDepth <= 0.4) { frontZoneDepth = 0.15 }
+        if !(frontZoneDepth >= 0.002 && frontZoneDepth <= 0.4) { frontZoneDepth = 0.02 }
         if screenW < 100 { screenW = 2880 }
         if screenH < 100 { screenH = 1800 }
         for _ in 0..<10 {

@@ -360,8 +360,8 @@ struct SettingsView: View {
                     .opacity(engine.useFrontCamera ? 0.4 : 1)
                     if engine.useFrontCamera {
                         HStack {
-                            Text(String(format: "检测区域厚度 %.0f cm", engine.frontZoneDepth * 100))
-                            Slider(value: $engine.frontZoneDepth, in: 0.03...0.35, step: 0.01)
+                            Text(String(format: "检测区域厚度 %.0f mm", engine.frontZoneDepth * 1000))
+                            Slider(value: $engine.frontZoneDepth, in: 0.002...0.35, step: 0.001)
                         }
                     }
                 }
