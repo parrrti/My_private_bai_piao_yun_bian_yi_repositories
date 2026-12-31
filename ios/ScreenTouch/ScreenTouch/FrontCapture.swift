@@ -126,12 +126,144 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
                               didOutput sampleBuffer: CMSampleBuffer,
                               from connection: AVCaptureConnection) {
         guard frontRunning, calibrated, sendEnabled else { return }
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         guard let depth = frontDepthMap else { return }
         if frontProcessing { return }
         frontProcessing = true
-        processFrontHands(pixelBuffer: pixelBuffer, depthMap: depth)
+        processFrontDepthTouches(depthMap: depth)
         frontProcessing = false
+    }
+
+    // MARK: - 前置「类红外触控」：只看深度，不检测手指
+
+    /// 逐像素把深度图反投影到相机空间，找出“紧贴屏幕平面那一小层”的像素团（像红外框只有碰到屏幕才响应），
+    /// 团心就是触点；完全不依赖 Vision 手指识别。
+    func processFrontDepthTouches(depthMap: CVPixelBuffer) {
+        if frontSize == .zero {
+            frontSize = CGSize(width: CVPixelBufferGetWidth(depthMap), height: CVPixelBufferGetHeight(depthMap))
+        }
+        if frontIntrinsics.cx == 0 {
+            frontSetupIntrinsics(width: Int(frontSize.width), height: Int(frontSize.height))
+        }
+        guard planeN != .zero else { return }
+        // 相机在平面哪一侧
+        let camSide: Float = simd_dot(-planeOrigin, planeN) >= 0 ? 1 : -1
+        let enter = max(touchEnter, 0.0008)
+        let bandTop = enter + 0.020          // 只认贴着平面 2cm 以内的接触层
+
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+        let dw = CVPixelBufferGetWidth(depthMap)
+        let dh = CVPixelBufferGetHeight(depthMap)
+        guard let base = CVPixelBufferGetBaseAddress(depthMap) else { return }
+        let bpr = CVPixelBufferGetBytesPerRow(depthMap)
+        let step = 5
+        let gw = max(1, dw / step)
+        let gh = max(1, dh / step)
+        var mask = [Bool](repeating: false, count: gw * gh)
+        for gy in 0..<gh {
+            let y = min(dh - 1, gy * step + step / 2)
+            for gx in 0..<gw {
+                let x = min(dw - 1, gx * step + step / 2)
+                let p = base.advanced(by: y * bpr + x * 4).assumingMemoryBound(to: Float32.self)
+                let d = p.pointee
+                guard d.isFinite, d > 0.05, d < 5 else { continue }
+                let nx = (Float(x) + 0.5) / Float(dw)
+                let ny = (Float(y) + 0.5) / Float(dh)
+                let w = frontUnproject(nx: nx, ny: ny, d: d)
+                let s = simd_dot(w - planeOrigin, planeN) * camSide
+                if s > enter && s < bandTop { mask[gy * gw + gx] = true }
+            }
+        }
+        // 连通域（4 邻域）
+        var visited = [Bool](repeating: false, count: gw * gh)
+        struct Blob { var world: simd_float3; var x: Float; var y: Float; var area: Int }
+        var blobs: [Blob] = []
+        let uu = simd_dot(planeU, planeU), vv = simd_dot(planeV, planeV)
+        for start in 0..<(gw * gh) where mask[start] && !visited[start] {
+            var stack = [start]
+            visited[start] = true
+            var sumW = simd_float3(0, 0, 0)
+            var sumA: Float = 0, sumB: Float = 0
+            var area = 0
+            while let cur = stack.popLast() {
+                area += 1
+                let cy = cur / gw, cx = cur % gw
+                let px = min(dw - 1, cx * step + step / 2)
+                let py = min(dh - 1, cy * step + step / 2)
+                let p = base.advanced(by: py * bpr + px * 4).assumingMemoryBound(to: Float32.self)
+                let d = p.pointee
+                if d.isFinite, d > 0.05, d < 5 {
+                    let nx = (Float(px) + 0.5) / Float(dw)
+                    let ny = (Float(py) + 0.5) / Float(dh)
+                    let w = frontUnproject(nx: nx, ny: ny, d: d)
+                    sumW += w
+                    sumA += simd_dot(w - planeOrigin, planeU) / uu
+                    sumB += simd_dot(w - planeOrigin, planeV) / vv
+                }
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx2 = cx + dx, ny2 = cy + dy
+                    guard nx2 >= 0, nx2 < gw, ny2 >= 0, ny2 < gh else { continue }
+                    let ni = ny2 * gw + nx2
+                    if mask[ni] && !visited[ni] { visited[ni] = true; stack.append(ni) }
+                }
+            }
+            guard area >= 2, area <= 260 else { continue }
+            let f = Float(area)
+            var x = sumA / f, y = sumB / f
+            if flipX { x = 1 - x }
+            if flipY { y = 1 - y }
+            blobs.append(Blob(world: sumW / f, x: min(max(x, 0), 1), y: min(max(y, 0), 1), area: area))
+        }
+
+        // 跟踪 + 去抖：连续出现 40ms 才算按下，消失 60ms 才算抬起
+        let now = CACurrentMediaTime()
+        var newTracks = frontTracks
+        var used = Set<Int>()
+        var active: [(id: Int, blob: Blob)] = []
+        for b in blobs {
+            var bestId: Int? = nil
+            var bestD: Float = 0.05
+            for t in frontTracks where !used.contains(t.id) {
+                let dd = simd_length(t.world - b.world)
+                if dd < bestD { bestD = dd; bestId = t.id }
+            }
+            if let id = bestId {
+                used.insert(id)
+                if let idx = newTracks.firstIndex(where: { $0.id == id }) {
+                    newTracks[idx].world = newTracks[idx].world * 0.5 + b.world * 0.5
+                    newTracks[idx].x = b.x; newTracks[idx].y = b.y
+                    newTracks[idx].lastSeen = now
+                }
+                active.append((id, b))
+            } else {
+                let id = nextId
+                nextId = (nextId + 1) % 10000
+                newTracks.append(FrontTrack(id: id, world: b.world, x: b.x, y: b.y,
+                                            firstSeen: now, lastSeen: now))
+            }
+        }
+        newTracks.removeAll { now - $0.lastSeen > 0.06 }
+        frontTracks = newTracks
+
+        // 只发稳定的（出现 >= 40ms）
+        var out: [TouchFinger] = []
+        var newDown: [Int: (x: Float, y: Float, world: simd_float3)] = [:]
+        for t in newTracks where now - t.firstSeen >= 0.04 && now - t.lastSeen < 0.06 {
+            let worldScreen = planeOrigin + planeU * (flipX ? 1 - t.x : t.x) + planeV * (flipY ? 1 - t.y : t.y)
+            let vp = frontProjectToView(worldScreen) ?? .zero
+            out.append(TouchFinger(id: t.id, x: t.x, y: t.y, down: true, vx: vp.x, vy: vp.y))
+            newDown[t.id] = (t.x, t.y, t.world)
+        }
+        if out.count > maxFingers {
+            out = Array(out.sorted { $0.x < $1.x }.prefix(maxFingers))
+            newDown = Dictionary(uniqueKeysWithValues: out.map { ($0.id, ($0.x, $0.y, simd_float3(0, 0, 0))) })
+        }
+        downFingers = newDown
+        DispatchQueue.main.async {
+            self.candidateViews = []
+            self.debugInfo = out.isEmpty ? "深度触控：无接触（贴近屏幕 2cm 内才算）" : "深度触控：\(out.count) 指接触"
+        }
+        emit(fingers: out)
     }
 
     // MARK: - 几何

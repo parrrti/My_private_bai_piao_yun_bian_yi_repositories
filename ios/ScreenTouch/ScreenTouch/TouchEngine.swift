@@ -115,6 +115,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     var frontProcessing = false
     var frontVideoOut: AVCaptureVideoDataOutput?
     var frontDepthOut: AVCaptureDepthDataOutput?
+    struct FrontTrack { var id: Int; var world: simd_float3; var x: Float; var y: Float; var firstSeen: TimeInterval; var lastSeen: TimeInterval }
+    var frontTracks: [FrontTrack] = []
 
     var host: String {
         didSet { UserDefaults.standard.set(host, forKey: "host") }
@@ -330,6 +332,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
 
     func beginCalibration() {
         if useFrontCamera && !frontRunning { startFrontCV() }
+        frontTracks = []
         cornerWorld = []
         calibProgress = 0
         calibrated = false
