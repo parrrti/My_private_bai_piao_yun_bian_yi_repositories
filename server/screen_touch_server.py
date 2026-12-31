@@ -463,6 +463,8 @@ def print_banner(port, width, height):
 
 
 PATTERN_STOP = threading.Event()
+# corner: -1 = 全屏纯白（旧模式）；0..3 = 屏幕四角白块（左上/右上/左下/右下），引导用户用手点电脑屏幕
+PATTERN_STATE = {"on": False, "corner": -1}
 
 
 def _show_pattern_win32(stop_event):
@@ -508,12 +510,40 @@ def _show_pattern_win32(stop_event):
     state = {"done": False}
 
     def wndproc(hwnd, msg, wparam, lparam):
-        if msg == 0x000F:  # WM_PAINT：整屏纯白
+        if msg == 0x000F:  # WM_PAINT
             ps = PAINTSTRUCT()
             hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
             brush = gdi32.CreateSolidBrush(0x00FFFFFF)
             r = RECT(0, 0, W, H)
             user32.FillRect(hdc, ctypes.byref(r), brush)
+            corner = PATTERN_STATE.get("corner", -1)
+            if corner >= 0:
+                # 黑底 + 目标角大白块
+                dark = gdi32.CreateSolidBrush(0x00000000)
+                user32.FillRect(hdc, ctypes.byref(r), dark)
+                gdi32.DeleteObject(dark)
+                m = int(min(W, H) * 0.05)
+                sq = int(min(W, H) * 0.10)
+                cx = m if corner in (0, 2) else W - m
+                cy = m if corner in (0, 1) else H - m
+                if corner in (0, 2):
+                    sr = RECT(cx, cy, cx + sq, cy + sq)
+                else:
+                    sr = RECT(cx - sq, cy, cx, cy + sq)
+                if corner in (1, 3):
+                    sr = RECT(sr.left, sr.top, sr.right, sr.bottom)
+                if corner in (2, 3):
+                    sr = RECT(sr.left, H - m - sq if corner in (0, 1) else sr.top, sr.right, sr.bottom)
+                # 简化：按角重算
+                if corner == 0:
+                    sr = RECT(m, m, m + sq, m + sq)
+                elif corner == 1:
+                    sr = RECT(W - m - sq, m, W - m, m + sq)
+                elif corner == 2:
+                    sr = RECT(m, H - m - sq, m + sq, H - m)
+                else:
+                    sr = RECT(W - m - sq, H - m - sq, W - m, H - m)
+                user32.FillRect(hdc, ctypes.byref(sr), brush)
             gdi32.DeleteObject(brush)
             user32.EndPaint(hwnd, ctypes.byref(ps))
             return 0
@@ -540,6 +570,7 @@ def _show_pattern_win32(stop_event):
     user32.SetForegroundWindow(hwnd)
     print("标定画面已全屏显示（纯白）：手机点「联合标定」自动识别屏幕，完成后自动关闭", flush=True)
     msg = MSG()
+    last_corner = PATTERN_STATE.get("corner", -1)
     while not stop_event.is_set():
         while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1) > 0:
             if msg.message == 0x0012:  # WM_QUIT
@@ -547,6 +578,10 @@ def _show_pattern_win32(stop_event):
                 break
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
+        cur = PATTERN_STATE.get("corner", -1)
+        if cur != last_corner:
+            last_corner = cur
+            user32.InvalidateRect(hwnd, None, True)
         time.sleep(0.01)
     try:
         user32.DestroyWindow(hwnd)
@@ -559,10 +594,11 @@ def _show_pattern_tk(stop_event):
     import tkinter as tk
     root = tk.Tk()
     root.attributes("-fullscreen", True)
-    root.configure(bg="white")
-    canvas = tk.Canvas(root, bg="white", highlightthickness=0)
+    root.configure(bg="black")
+    canvas = tk.Canvas(root, bg="black", highlightthickness=0)
     canvas.pack(fill="both", expand=True)
     root.bind("<Escape>", lambda e: stop_event.set())
+    last_corner = [None]
 
     def watch():
         if stop_event.is_set():
@@ -571,7 +607,24 @@ def _show_pattern_tk(stop_event):
             except Exception:
                 pass
             return
-        root.after(50, watch)
+        corner = PATTERN_STATE.get("corner", -1)
+        if corner != last_corner[0]:
+            last_corner[0] = corner
+            w = root.winfo_screenwidth()
+            h = root.winfo_screenheight()
+            canvas.delete("all")
+            if corner < 0:
+                canvas.configure(bg="white")
+                canvas.create_rectangle(0, 0, w, h, fill="white", outline="white")
+            else:
+                canvas.configure(bg="black")
+                canvas.create_rectangle(0, 0, w, h, fill="black", outline="black")
+                m = int(min(w, h) * 0.05)
+                sq = int(min(w, h) * 0.10)
+                x0 = m if corner in (0, 2) else w - m - sq
+                y0 = m if corner in (0, 1) else h - m - sq
+                canvas.create_rectangle(x0, y0, x0 + sq, y0 + sq, fill="white", outline="white")
+        root.after(30, watch)
 
     watch()
     print("标定画面已全屏显示（纯白）：手机点「联合标定」自动识别屏幕，完成后自动关闭", flush=True)
@@ -587,13 +640,15 @@ def show_pattern(stop_event=None):
         _show_pattern_tk(ev)
 
 
-def pattern_control(on):
-    """在主流程里按手机指令开关全屏白色标定画面。"""
+def pattern_control(on, corner=-1):
+    """在主流程里按手机指令开关标定画面。corner>=0 显示对应角的白块（黑底）。"""
     global _pattern_thread
     try:
         _pattern_thread
     except NameError:
         _pattern_thread = None
+    PATTERN_STATE["on"] = bool(on)
+    PATTERN_STATE["corner"] = corner if on else -1
     if on:
         if _pattern_thread is not None and _pattern_thread.is_alive():
             return True
@@ -644,11 +699,18 @@ def serve_loop(args, inj, sock):
                 continue
             if msg.get("cmd") == "pattern":
                 on = bool(msg.get("on", True))
-                pattern_control(on)
-                print(("✓ 手机请求显示标定屏幕（全屏纯白）" if on else "✓ 手机请求关闭标定屏幕"), flush=True)
+                corner = int(msg.get("corner", -1))
+                pattern_control(on, corner)
+                if not on:
+                    print("✓ 手机请求关闭标定画面", flush=True)
+                elif corner >= 0:
+                    names = ["左上", "右上", "左下", "右下"]
+                    print(f"✓ 标定：请在电脑屏幕上用手指点「{names[corner]}」角的白色方块", flush=True)
+                else:
+                    print("✓ 手机请求显示全屏纯白", flush=True)
                 try:
-                    sock.sendto(("{\"ack\":%s,\"pattern\":%s,\"w\":%d,\"h\":%d}" % (
-                        msg.get("t", 0), "1" if on else "0", args.width, args.height)).encode(), addr)
+                    sock.sendto(("{\"ack\":%s,\"pattern\":%s,\"corner\":%d,\"w\":%d,\"h\":%d}" % (
+                        msg.get("t", 0), "1" if on else "0", corner, args.width, args.height)).encode(), addr)
                 except Exception:
                     pass
                 continue

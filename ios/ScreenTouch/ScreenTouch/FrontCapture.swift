@@ -143,18 +143,9 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
                   let depth = frontDepthMap else { return }
             let now = CACurrentMediaTime()
-            if now - frontJointLastTry >= 0.35 {
+            if now - frontJointLastTry >= 0.08 {
                 frontJointLastTry = now
-                if detectFrontScreen(pixelBuffer: pixelBuffer, depthMap: depth) {
-                    return
-                }
-                if now - frontJointStart > 8.0 {
-                    frontJointActive = false
-                    sendPattern(on: false)
-                    DispatchQueue.main.async {
-                        self.status = "联定失败：没在画面里找到白色屏幕（电脑要先运行新版服务端；手机对着屏幕白色区域，别太斜）"
-                    }
-                }
+                processGuidedCorner(pixelBuffer: pixelBuffer, depthMap: depth, now: now)
             }
             return
         }
@@ -371,14 +362,17 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         return nil
     }
 
-        // MARK: - 联合标定：电脑显示全屏纯白，手机自动识别屏幕平面和四角
+        // MARK: - 电脑屏幕点角标定：电脑显示角白块，用户用手在电脑屏幕上点四角
 
-    func sendPattern(on: Bool) {
-        let payload: [String: Any] = [
+    let cornerNames = ["左上", "右上", "左下", "右下"]
+
+    func sendPattern(on: Bool, corner: Int = -1) {
+        var payload: [String: Any] = [
             "t": Int(Date().timeIntervalSince1970 * 1000),
             "cmd": "pattern",
             "on": on
         ]
+        if on && corner >= 0 { payload["corner"] = corner }
         if let data = try? JSONSerialization.data(withJSONObject: payload) {
             udp.send(data, host: host, port: UInt16(port))
         }
@@ -394,143 +388,114 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         frontJointActive = true
         frontJointStart = CACurrentMediaTime()
         frontJointLastTry = 0
-        status = "正在让电脑显示全屏纯白画面…"
-        sendPattern(on: true)
+        frontCornerIndex = 0
+        frontMarkerReady = false
+        frontMarkerTouchFrames = 0
+        let name = cornerNames[0]
+        frontCornerPrompt = "请在电脑屏幕上用手点「\(name)」角的白色方块"
+        status = "标定 0/4：\(frontCornerPrompt)"
+        sendPattern(on: true, corner: 0)
     }
 
     func cancelJointCalibration() {
         frontJointActive = false
         sendPattern(on: false)
-        status = "已取消联合标定"
+        status = "已取消标定"
     }
 
-    /// 从彩色帧找白色屏幕区域 → 深度反投影 → 拟合屏幕平面 → 求四角（保持电脑屏幕比例）
-    func detectFrontScreen(pixelBuffer: CVPixelBuffer, depthMap: CVPixelBuffer) -> Bool {
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-        let vw = CVPixelBufferGetWidth(pixelBuffer)
-        let vh = CVPixelBufferGetHeight(pixelBuffer)
+    /// 每帧：找白色方块 → 取屏幕基准深度 → 等手指在方块处碰屏幕 → 记下这个角的 3D 位置
+    func processGuidedCorner(pixelBuffer: CVPixelBuffer, depthMap: CVPixelBuffer, now: TimeInterval) {
         let dw = CVPixelBufferGetWidth(depthMap)
         let dh = CVPixelBufferGetHeight(depthMap)
-        guard let vbase = CVPixelBufferGetBaseAddress(pixelBuffer),
-              let dbase = CVPixelBufferGetBaseAddress(depthMap) else { return false }
         if frontSize == .zero { frontSize = CGSize(width: dw, height: dh) }
         if frontIntrinsics.cx == 0 { frontSetupIntrinsics(width: dw, height: dh) }
-        let vbpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        let dbpr = CVPixelBufferGetBytesPerRow(depthMap)
-
-        var pts: [simd_float3] = []
-        let step = 4
-        var whiteCount = 0
-        var total = 0
-        var gy = step / 2
-        while gy < vh {
-            let row = vbase.advanced(by: gy * vbpr)
-            var gx = step / 2
-            while gx < vw {
-                total += 1
-                let px = row.advanced(by: gx * 4).assumingMemoryBound(to: UInt8.self)
-                let b = Int(px[0]), g = Int(px[1]), r = Int(px[2])
-                let luma = (r * 299 + g * 587 + b * 114) / 1000
-                let mx = max(r, max(g, b)), mn = min(r, min(g, b))
-                if luma > 185 && mx - mn < 45 {
-                    whiteCount += 1
-                    let nx = (Float(gx) + 0.5) / Float(vw)
-                    let ny = (Float(gy) + 0.5) / Float(vh)
-                    let dx = min(dw - 1, Int(nx * Float(dw)))
-                    let dy = min(dh - 1, Int(ny * Float(dh)))
-                    let dp = dbase.advanced(by: dy * dbpr + dx * 4).assumingMemoryBound(to: Float32.self)
-                    let d = dp.pointee
-                    if d.isFinite && d > 0.08 && d < 3.0 {
-                        pts.append(frontUnproject(nx: nx, ny: ny, d: d))
+        if now - frontJointStart > 40 {
+            frontJointActive = false
+            sendPattern(on: false)
+            DispatchQueue.main.async { self.status = "标定超时，已退出" }
+            return
+        }
+        if !frontMarkerReady {
+            // 彩色帧里找白色方块中心
+            CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+            let vw = CVPixelBufferGetWidth(pixelBuffer)
+            let vh = CVPixelBufferGetHeight(pixelBuffer)
+            let vbpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            var sumX: Float = 0, sumY: Float = 0, cnt = 0
+            if let vbase = CVPixelBufferGetBaseAddress(pixelBuffer) {
+                var gy = 2
+                while gy < vh {
+                    let row = vbase.advanced(by: gy * vbpr)
+                    var gx = 2
+                    while gx < vw {
+                        let px = row.advanced(by: gx * 4).assumingMemoryBound(to: UInt8.self)
+                        let b = Int(px[0]), g = Int(px[1]), r = Int(px[2])
+                        let luma = (r * 299 + g * 587 + b * 114) / 1000
+                        let mx = max(r, max(g, b)), mn = min(r, min(g, b))
+                        if luma > 180 && mx - mn < 50 {
+                            sumX += Float(gx); sumY += Float(gy); cnt += 1
+                        }
+                        gx += 4
                     }
+                    gy += 4
                 }
-                gx += step
             }
-            gy += step
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+            guard cnt >= 8 else {
+                DispatchQueue.main.async { self.status = "标定 \(self.frontCornerIndex)/4：没看到白色方块（对准电脑屏幕）" }
+                return
+            }
+            let nx = sumX / Float(cnt) / Float(vw)
+            let ny = sumY / Float(cnt) / Float(vh)
+            guard let d = sampleFrontDepth(depthMap: depthMap, nx: nx, ny: ny) else { return }
+            frontMarkerNx = nx
+            frontMarkerNy = ny
+            frontMarkerD0 = d
+            frontMarkerReady = true
+            frontMarkerTouchFrames = 0
+            let name = cornerNames[frontCornerIndex]
+            DispatchQueue.main.async {
+                self.frontCornerPrompt = "请在电脑屏幕上用手点「\(name)」角的白色方块"
+                self.status = "标定 \(self.frontCornerIndex)/4：\(self.frontCornerPrompt)"
+            }
+            return
         }
-        guard whiteCount > max(60, total / 100), pts.count > 80 else { return false }
+        // 手指碰到方块：方块像素处深度比屏幕基准近
+        guard let dcur = sampleFrontDepth(depthMap: depthMap, nx: frontMarkerNx, ny: frontMarkerNy) else {
+            return
+        }
+        if dcur < frontMarkerD0 - 0.010 {
+            frontMarkerTouchFrames += 1
+        } else {
+            frontMarkerTouchFrames = 0
+        }
+        guard frontMarkerTouchFrames >= 2 else { return }
 
-        // 1) 质心 + 协方差
-        var c = simd_float3(0, 0, 0)
-        for p in pts { c += p }
-        c /= Float(pts.count)
-        var cov = [[Float]](repeating: [Float](repeating: 0, count: 3), count: 3)
-        for p in pts {
-            let d = p - c
-            let v = [d.x, d.y, d.z]
-            for i in 0..<3 { for j in 0..<3 { cov[i][j] += v[i] * v[j] } }
+        // 屏幕表面角的 3D 点（用基准深度，不用手指深度）
+        let p = frontUnproject(nx: frontMarkerNx, ny: frontMarkerNy, d: frontMarkerD0)
+        cornerWorld.append(p)
+        calibProgress = cornerWorld.count
+        frontMarkerReady = false
+        frontMarkerTouchFrames = 0
+        if frontCornerIndex < 3 {
+            frontCornerIndex += 1
+            let name = cornerNames[frontCornerIndex]
+            sendPattern(on: true, corner: frontCornerIndex)
+            DispatchQueue.main.async {
+                self.frontCornerPrompt = "请在电脑屏幕上用手点「\(name)」角的白色方块"
+                self.status = "标定 \(self.frontCornerIndex)/4：\(self.frontCornerPrompt)"
+            }
+        } else {
+            frontJointActive = false
+            sendPattern(on: false)
+            DispatchQueue.main.async {
+                self.frontCornerPrompt = ""
+                self.finishCalibration()
+            }
         }
-        let n0 = Float(pts.count)
-        for i in 0..<3 { for j in 0..<3 { cov[i][j] /= n0 } }
-        // 2) 最小特征向量 = 平面法线（对 trace*I - cov 做幂迭代）
-        let traceC = cov[0][0] + cov[1][1] + cov[2][2]
-        var a = [[Float]](repeating: [Float](repeating: 0, count: 3), count: 3)
-        for i in 0..<3 { for j in 0..<3 { a[i][j] = (i == j ? traceC : 0) - cov[i][j] } }
-        var nv = simd_float3(1, 0.3, 0.2)
-        for _ in 0..<40 {
-            let x = a[0][0] * nv.x + a[0][1] * nv.y + a[0][2] * nv.z
-            let y = a[1][0] * nv.x + a[1][1] * nv.y + a[1][2] * nv.z
-            let z = a[2][0] * nv.x + a[2][1] * nv.y + a[2][2] * nv.z
-            let ln = sqrt(x * x + y * y + z * z)
-            if ln < 1e-9 { break }
-            nv = simd_float3(x / ln, y / ln, z / ln)
-        }
-        guard simd_length(nv) > 0.5 else { return false }
-        // 法线朝向相机
-        if simd_dot(nv, -c) < 0 { nv = -nv }
-
-        // 3) 屏幕平面内的横/纵轴：尽量贴近图像的右/下方向
-        let camX = simd_float3(1, 0, 0)
-        let camY = simd_float3(0, 1, 0)
-        var e1 = camX - nv * simd_dot(camX, nv)
-        if simd_length(e1) < 0.2 { e1 = camY - nv * simd_dot(camY, nv) }
-        e1 = simd_normalize(e1)
-        var e2 = simd_normalize(simd_cross(nv, e1))
-        if simd_dot(e2, camY) < 0 { e2 = -e2 }
-        if simd_dot(simd_cross(e1, e2), nv) < 0 { e2 = -e2 }
-
-        // 4) 投影范围（取 0.5%~99.5% 分位抗噪）
-        var as_: [Float] = []
-        var bs_: [Float] = []
-        as_.reserveCapacity(pts.count); bs_.reserveCapacity(pts.count)
-        for p in pts {
-            let d = p - c
-            as_.append(simd_dot(d, e1))
-            bs_.append(simd_dot(d, e2))
-        }
-        as_.sort(); bs_.sort()
-        let lo = max(0, Int(Float(as_.count) * 0.005))
-        let hi = min(as_.count - 1, Int(Float(as_.count) * 0.995))
-        let a0 = as_[lo], a1 = as_[hi]
-        let b0 = bs_[lo], b1 = bs_[hi]
-        guard a1 - a0 > 0.05, b1 - b0 > 0.03 else { return false }
-        // 屏幕横屏：宽应大于高；若明显颠倒就交换 e1/e2
-        var e1f = e1, e2f = e2, aa0 = a0, aa1 = a1, bb0 = b0, bb1 = b1
-        if screenW >= screenH && (a1 - a0) < (b1 - b0) {
-            e1f = e2; e2f = -e1
-            aa0 = b0; aa1 = b1; bb0 = -a1; bb1 = -a0
-        }
-        let tl = c + e1f * aa0 + e2f * bb0
-        let tr = c + e1f * aa1 + e2f * bb0
-        let bl = c + e1f * aa0 + e2f * bb1
-        let br = c + e1f * aa1 + e2f * bb1
-        sendPattern(on: false)
-        let wcm = simd_length(tr - tl) * 100
-        let hcm = simd_length(bl - tl) * 100
-        DispatchQueue.main.async {
-            self.cornerWorld = [tl, tr, bl, br]
-            self.adjustBase = self.cornerWorld
-            self.frontJointActive = false
-            self.finishCalibration()
-            self.status = String(format: "联合标定完成：%.0f×%.0f cm；检测区域 %.0f~%.0f cm 厚",
-                                 wcm, hcm, self.touchEnter * 100,
-                                 (self.touchEnter + self.frontZoneDepth) * 100)
-        }
-        return true
     }
 
-    // MARK: - 前置标定点击
+    // MARK: - 前置标定点击    // MARK: - 前置标定点击
 
     func addFrontCalibrationTap(deviceNorm: CGPoint) {
         guard cornerWorld.count < 4 else { return }

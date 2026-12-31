@@ -123,6 +123,13 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     var frontJointStart: TimeInterval = 0
     var frontJointLastTry: TimeInterval = 0
     var frontJointBuffer: CVPixelBuffer?
+    var frontCornerIndex = 0
+    var frontMarkerReady = false
+    var frontMarkerNx: Float = 0
+    var frontMarkerNy: Float = 0
+    var frontMarkerD0: Float = 0
+    var frontMarkerTouchFrames = 0
+    @Published var frontCornerPrompt: String = ""
     @Published var frontZoneDepth: Float = 0.15 {
         didSet { if !initializing { UserDefaults.standard.set(frontZoneDepth, forKey: "frontZoneDepth") } }
     }
