@@ -479,7 +479,8 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         if simd_dot(simd_cross(e1, e2), nv) < 0 { e2 = -e2 }
 
         // 4) 投影范围（取 0.5%~99.5% 分位抗噪）
-        var as_[Float] = [], bs_: [Float] = []
+        var as_: [Float] = []
+        var bs_: [Float] = []
         as_.reserveCapacity(pts.count); bs_.reserveCapacity(pts.count)
         for p in pts {
             let d = p - c
