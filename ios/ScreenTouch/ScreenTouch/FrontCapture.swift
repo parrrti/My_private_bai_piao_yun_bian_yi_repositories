@@ -364,7 +364,7 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
 
         // MARK: - 电脑屏幕点角标定：电脑显示角白块，用户用手在电脑屏幕上点四角
 
-    let cornerNames = ["左上", "右上", "左下", "右下"]
+    var cornerNames: [String] { ["左上", "右上", "左下", "右下"] }
 
     func sendPattern(on: Bool, corner: Int = -1) {
         var payload: [String: Any] = [
