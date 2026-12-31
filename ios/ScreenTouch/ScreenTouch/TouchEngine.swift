@@ -115,6 +115,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     var frontProcessing = false
     var frontVideoOut: AVCaptureVideoDataOutput?
     var frontDepthOut: AVCaptureDepthDataOutput?
+    var frontDevice: AVCaptureDevice?
+    var frontBaseFx: Float = 500
     struct FrontTrack { var id: Int; var world: simd_float3; var x: Float; var y: Float; var firstSeen: TimeInterval; var lastSeen: TimeInterval }
     var frontTracks: [FrontTrack] = []
     @Published var frontJointActive = false
@@ -246,9 +248,27 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
 
     func setNativeZoom(_ z: CGFloat) {
         if useFrontCamera || frontRunning {
-            camZoom = 1.0
-            lastAppliedZoom = 1.0
-            if abs(nativeZoom - 1.0) > 0.001 { DispatchQueue.main.async { self.nativeZoom = 1.0 } }
+            let clamped = min(max(z, 1.0), 3.0)
+            camZoom = clamped
+            lastAppliedZoom = clamped
+            UserDefaults.standard.set(Double(clamped), forKey: "camZoom")
+            if abs(nativeZoom - clamped) > 0.001 {
+                DispatchQueue.main.async { self.nativeZoom = clamped }
+            }
+            if let dev = frontDevice {
+                do {
+                    try dev.lockForConfiguration()
+                    let maxZ = min(3.0, dev.activeFormat.videoMaxZoomFactor)
+                    let target = min(max(CGFloat(clamped), dev.minAvailableVideoZoomFactor), maxZ)
+                    dev.videoZoomFactor = target
+                    dev.unlockForConfiguration()
+                } catch {
+                    status = "前置相机变焦失败"
+                }
+            }
+            // 数码变焦等效于焦距同比例放大，深度反投影内参同步缩放
+            frontIntrinsics.fx = frontBaseFx * Float(clamped)
+            frontIntrinsics.fy = frontBaseFx * Float(clamped)
             return
         }
         let clamped = min(max(z, 1.0), 3.0)

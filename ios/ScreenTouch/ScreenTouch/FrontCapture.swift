@@ -91,8 +91,20 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
         let longSide = Float(max(dims.width, dims.height))
         let fx = (longSide / 2) / max(tan(hfov / 2), 0.01)
+        frontBaseFx = fx
         frontIntrinsics = (fx, fx, 0, 0) // cx/cy 拿到首帧尺寸后填
         frontSize = .zero
+        frontDevice = device
+        // 应用保存的缩放
+        let startZoom = min(max(CGFloat(camZoom), 1.0), 3.0)
+        do {
+            try device.lockForConfiguration()
+            let maxZ = min(3.0, device.activeFormat.videoMaxZoomFactor)
+            device.videoZoomFactor = min(max(startZoom, device.minAvailableVideoZoomFactor), maxZ)
+            device.unlockForConfiguration()
+            frontIntrinsics.fx = fx * Float(startZoom)
+            frontIntrinsics.fy = fx * Float(startZoom)
+        } catch {}
         frontRunning = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.capSession.startRunning()
