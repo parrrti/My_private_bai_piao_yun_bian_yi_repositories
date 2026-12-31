@@ -452,9 +452,9 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         let n0 = Float(pts.count)
         for i in 0..<3 { for j in 0..<3 { cov[i][j] /= n0 } }
         // 2) 最小特征向量 = 平面法线（对 trace*I - cov 做幂迭代）
-        let tr = cov[0][0] + cov[1][1] + cov[2][2]
+        let traceC = cov[0][0] + cov[1][1] + cov[2][2]
         var a = [[Float]](repeating: [Float](repeating: 0, count: 3), count: 3)
-        for i in 0..<3 { for j in 0..<3 { a[i][j] = (i == j ? tr : 0) - cov[i][j] } }
+        for i in 0..<3 { for j in 0..<3 { a[i][j] = (i == j ? traceC : 0) - cov[i][j] } }
         var nv = simd_float3(1, 0.3, 0.2)
         for _ in 0..<40 {
             let x = a[0][0] * nv.x + a[0][1] * nv.y + a[0][2] * nv.z
