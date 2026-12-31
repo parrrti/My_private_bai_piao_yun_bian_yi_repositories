@@ -206,7 +206,7 @@ struct ContentView: View {
 
                     // 底部控制条
                     HStack(spacing: 10) {
-                        Button(engine.calibrated ? "重新标定" : "标定屏幕") {
+                        Button(engine.useFrontCamera ? (engine.calibrated ? "重新联定" : "联合标定") : (engine.calibrated ? "重新标定" : "标定屏幕")) {
                             engine.beginCalibration()
                         }
                         .buttonStyle(.borderedProminent)
@@ -221,9 +221,11 @@ struct ContentView: View {
                             Button("选择") { showCornerPicker = true }
                                 .buttonStyle(.borderedProminent)
                         }
-                        if engine.calibProgress > 0 && !engine.calibrated {
-                            Button("取消") { engine.cancelCalibration() }
-                                .buttonStyle(.bordered)
+                        if (engine.calibProgress > 0 && !engine.calibrated) || engine.frontJointActive {
+                            Button("取消") {
+                                if engine.frontJointActive { engine.cancelJointCalibration() } else { engine.cancelCalibration() }
+                            }
+                            .buttonStyle(.bordered)
                         }
 
                         Button(engine.sendEnabled ? "暂停" : "继续") {
@@ -306,7 +308,7 @@ struct SettingsView: View {
                 Section("相机") {
                     Toggle("前置原深感摄像头（CV 模式，短距高精度）", isOn: $engine.useFrontCamera)
                     Toggle("高精度深度（平滑深度图）", isOn: $engine.highPrecision)
-                    Text("后置 = 广角+LiDAR；前置 = 原深感深度 + Vision 手部关键点在相机坐标系里算（不用 ARKit 前置 AR），手机固定后点四角标定，精度可到 1mm。")
+                    Text("后置 = 广角+LiDAR。前置 = 原深感深度 + 电脑联合标定（电脑显示全屏纯白，手机自动识别屏幕形状位置），不用检测手指，检测区里有物体就算触控。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -350,9 +352,15 @@ struct SettingsView: View {
                         Text(String(format: "离开阈值 %.0f mm", engine.touchExit * 1000))
                         Slider(value: $engine.touchExit, in: engine.useFrontCamera ? 0.001...0.02 : 0.01...0.20, step: 0.0005)
                     }
+                    if engine.useFrontCamera {
+                        HStack {
+                            Text(String(format: "检测区域厚度 %.0f cm", engine.frontZoneDepth * 100))
+                            Slider(value: $engine.frontZoneDepth, in: 0.03...0.35, step: 0.01)
+                        }
+                    }
                 }
                 Section {
-                    Text("触摸阈值是手指尖到屏幕平面的距离。后置 LiDAR 用毫米级；前置 CV 原深感支持 0.5~2mm 高精度。")
+                    Text("后置 LiDAR：阈值是指尖到屏幕平面的距离。前置模式：手机放屏幕侧面，「联合标定」自动识别屏幕；屏幕前方 起点+厚度 的空间里出现物体就算触控，物体位置投影到屏幕。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

@@ -462,8 +462,11 @@ def print_banner(port, width, height):
     print(line, flush=True)
 
 
-def _show_pattern_win32():
-    """Windows 原生 Win32 全屏黑底 + 四个白块（不依赖 tkinter）。Esc 退出。"""
+PATTERN_STOP = threading.Event()
+
+
+def _show_pattern_win32(stop_event):
+    """Windows 原生 Win32 全屏纯白标定画面（手机从侧面/正面拍白色屏幕区域自动定屏幕形状），Esc 或手机指令退出。"""
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
 
@@ -496,25 +499,28 @@ def _show_pattern_win32():
             ("rgbReserved", ctypes.c_byte * 32),
         ]
 
+    class MSG(ctypes.Structure):
+        _fields_ = [("hwnd", ctypes.c_void_p), ("message", ctypes.c_uint),
+                    ("wParam", ctypes.c_size_t), ("lParam", ctypes.c_ssize_t),
+                    ("time", ctypes.c_uint), ("pt", ctypes.c_long * 2)]
+
     W, H = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+    state = {"done": False}
 
     def wndproc(hwnd, msg, wparam, lparam):
-        if msg == 0x000F:  # WM_PAINT
+        if msg == 0x000F:  # WM_PAINT：整屏纯白
             ps = PAINTSTRUCT()
             hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
             brush = gdi32.CreateSolidBrush(0x00FFFFFF)
-            m = int(min(W, H) * 0.06)
-            for fx, fy in ((0.1, 0.1), (0.9, 0.1), (0.1, 0.9), (0.9, 0.9)):
-                cx, cy = int(W * fx), int(H * fy)
-                r = RECT(cx - m // 2, cy - m // 2, cx + m // 2, cy + m // 2)
-                user32.FillRect(hdc, ctypes.byref(r), brush)
+            r = RECT(0, 0, W, H)
+            user32.FillRect(hdc, ctypes.byref(r), brush)
             gdi32.DeleteObject(brush)
             user32.EndPaint(hwnd, ctypes.byref(ps))
             return 0
-        if msg == 0x0100 and wparam == 0x1B:  # WM_KEYDOWN + VK_ESCAPE
-            user32.DestroyWindow(hwnd)
+        if msg == 0x0100 and wparam == 0x1B:  # Esc
+            stop_event.set()
             return 0
-        if msg == 0x0002:  # WM_DESTROY
+        if msg == 0x0002:
             user32.PostQuitMessage(0)
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -525,51 +531,83 @@ def _show_pattern_win32():
     cls.style = 0x0001 | 0x0002
     cls.lpfnWndProc = proc
     cls.hInstance = hinst
-    cls.hbrBackground = gdi32.CreateSolidBrush(0x00000000)
+    cls.hbrBackground = gdi32.CreateSolidBrush(0x00FFFFFF)
     cls.lpszClassName = "ScreenTouchPattern"
     user32.RegisterClassW(ctypes.byref(cls))
     hwnd = user32.CreateWindowExW(0x8, "ScreenTouchPattern", "ScreenTouch Pattern",
                                   0x80000000 | 0x10000000, 0, 0, W, H, None, None, hinst, None)
     user32.ShowWindow(hwnd, 5)
     user32.SetForegroundWindow(hwnd)
-    print("标定图案已全屏显示：手机点「自动定位」后按 Esc 退出图案", flush=True)
+    print("标定画面已全屏显示（纯白）：手机点「联合标定」自动识别屏幕，完成后自动关闭", flush=True)
+    msg = MSG()
+    while not stop_event.is_set():
+        while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1) > 0:
+            if msg.message == 0x0012:  # WM_QUIT
+                stop_event.set()
+                break
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        time.sleep(0.01)
+    try:
+        user32.DestroyWindow(hwnd)
+    except Exception:
+        pass
 
-    msg = wintypes.MSG()
-    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-        user32.TranslateMessage(ctypes.byref(msg))
-        user32.DispatchMessageW(ctypes.byref(msg))
 
-
-def _show_pattern_tk():
-    """Linux 全屏黑底 + 四角 10%/90% 处白色方块（tkinter）。Esc 退出。"""
+def _show_pattern_tk(stop_event):
+    """Linux 全屏纯白标定画面（tkinter），Esc 或手机指令退出。"""
     import tkinter as tk
     root = tk.Tk()
     root.attributes("-fullscreen", True)
-    root.configure(bg="black")
-    canvas = tk.Canvas(root, bg="black", highlightthickness=0)
+    root.configure(bg="white")
+    canvas = tk.Canvas(root, bg="white", highlightthickness=0)
     canvas.pack(fill="both", expand=True)
+    root.bind("<Escape>", lambda e: stop_event.set())
 
-    def draw():
-        w = root.winfo_screenwidth()
-        h = root.winfo_screenheight()
-        m = int(min(w, h) * 0.06)
-        canvas.delete("all")
-        for fx, fy in [(0.1, 0.1), (0.9, 0.1), (0.1, 0.9), (0.9, 0.9)]:
-            cx, cy = int(w * fx), int(h * fy)
-            canvas.create_rectangle(cx - m // 2, cy - m // 2, cx + m // 2, cy + m // 2, fill="white", outline="white")
-        root.after(500, draw)
+    def watch():
+        if stop_event.is_set():
+            try:
+                root.destroy()
+            except Exception:
+                pass
+            return
+        root.after(50, watch)
 
-    draw()
-    root.bind("<Escape>", lambda e: root.destroy())
-    print("标定图案已全屏显示：手机点「自动定位」后按 Esc 退出图案", flush=True)
+    watch()
+    print("标定画面已全屏显示（纯白）：手机点「联合标定」自动识别屏幕，完成后自动关闭", flush=True)
     root.mainloop()
 
 
-def show_pattern():
+def show_pattern(stop_event=None):
+    ev = stop_event or PATTERN_STOP
+    ev.clear()
     if sys.platform == "win32":
-        _show_pattern_win32()
+        _show_pattern_win32(ev)
     else:
-        _show_pattern_tk()
+        _show_pattern_tk(ev)
+
+
+def pattern_control(on):
+    """在主流程里按手机指令开关全屏白色标定画面。"""
+    global _pattern_thread
+    try:
+        _pattern_thread
+    except NameError:
+        _pattern_thread = None
+    if on:
+        if _pattern_thread is not None and _pattern_thread.is_alive():
+            return True
+        PATTERN_STOP.clear()
+        _pattern_thread = threading.Thread(target=show_pattern, args=(PATTERN_STOP,), daemon=True)
+        _pattern_thread.start()
+        return True
+    else:
+        PATTERN_STOP.set()
+        if _pattern_thread is not None and _pattern_thread.is_alive():
+            _pattern_thread.join(timeout=1.0)
+            if _pattern_thread.is_alive():
+                print("⚠ 标定画面没关掉，请按 Esc", flush=True)
+        return True
 
 
 def serve_loop(args, inj, sock):
@@ -603,6 +641,16 @@ def serve_loop(args, inj, sock):
                 msg = json.loads(data.decode("utf-8"))
             except Exception as exc:
                 print("bad packet:", exc, flush=True)
+                continue
+            if msg.get("cmd") == "pattern":
+                on = bool(msg.get("on", True))
+                pattern_control(on)
+                print(("✓ 手机请求显示标定屏幕（全屏纯白）" if on else "✓ 手机请求关闭标定屏幕"), flush=True)
+                try:
+                    sock.sendto(("{\"ack\":%s,\"pattern\":%s,\"w\":%d,\"h\":%d}" % (
+                        msg.get("t", 0), "1" if on else "0", args.width, args.height)).encode(), addr)
+                except Exception:
+                    pass
                 continue
             fingers = msg.get("fingers", [])
             if smoother is not None:
@@ -642,7 +690,7 @@ def main():
     ap.add_argument("--no-pause", action="store_true", help="出错退出时不暂停")
     ap.add_argument("--mouse", action="store_true", help="兼容旧参数（现在默认就是鼠标注入）")
     ap.add_argument("--touch", action="store_true", help="Windows: 改用 InjectTouchInput 原生触摸注入（默认 SendInput 鼠标）")
-    ap.add_argument("--pattern", action="store_true", help="全屏显示 4 个白色标定方块（手机点「自动定位」可精确锁定，Esc 退出）")
+    ap.add_argument("--pattern", action="store_true", help="启动时全屏显示纯白标定画面（手机「联合标定」会自动开关，Esc 也可关）")
     ap.add_argument("--port", type=int, default=5055)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--verbose", action="store_true")
@@ -685,7 +733,7 @@ def main():
         import threading
         t = threading.Thread(target=serve_loop, args=(args, inj, sock), daemon=True)
         t.start()
-        print("模式: --pattern 全屏标定图案（四个白块，按 Esc 退出图案）", flush=True)
+        print("模式: --pattern 启动即显示全屏纯白标定画面（手机联定后自动关闭，Esc 也可关）", flush=True)
         show_pattern()
         sys.exit(0)
     serve_loop(args, inj, sock)

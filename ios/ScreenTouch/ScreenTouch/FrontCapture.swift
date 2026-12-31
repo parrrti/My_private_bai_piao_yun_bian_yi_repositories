@@ -62,6 +62,7 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
 
         let vout = AVCaptureVideoDataOutput()
         vout.alwaysDiscardsLateVideoFrames = true
+        vout.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         vout.setSampleBufferDelegate(self, queue: frontVideoQueue)
         if capSession.canAddOutput(vout) { capSession.addOutput(vout) }
 
@@ -96,9 +97,9 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.capSession.startRunning()
         }
-        status = "前置 CV 深度模式：手动点四角标定（手机需固定）"
-        touchEnter = min(touchEnter, 0.003)
-        touchExit = max(touchExit, touchEnter * 1.5)
+        status = "前置深度触控：手机放屏幕侧面固定，点「联合标定」自动识别屏幕"
+        if touchEnter < 0.002 || touchEnter > 0.05 { touchEnter = 0.005 }
+        if touchExit < touchEnter { touchExit = touchEnter * 2 }
     }
 
     func stopFrontCV() {
@@ -125,7 +126,27 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
     public func captureOutput(_ output: AVCaptureOutput,
                               didOutput sampleBuffer: CMSampleBuffer,
                               from connection: AVCaptureConnection) {
-        guard frontRunning, calibrated, sendEnabled else { return }
+        guard frontRunning else { return }
+        if frontJointActive {
+            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+                  let depth = frontDepthMap else { return }
+            let now = CACurrentMediaTime()
+            if now - frontJointLastTry >= 0.35 {
+                frontJointLastTry = now
+                if detectFrontScreen(pixelBuffer: pixelBuffer, depthMap: depth) {
+                    return
+                }
+                if now - frontJointStart > 8.0 {
+                    frontJointActive = false
+                    sendPattern(on: false)
+                    DispatchQueue.main.async {
+                        self.status = "联定失败：没在画面里找到白色屏幕（电脑要先运行新版服务端；手机对着屏幕白色区域，别太斜）"
+                    }
+                }
+            }
+            return
+        }
+        guard calibrated, sendEnabled else { return }
         guard let depth = frontDepthMap else { return }
         if frontProcessing { return }
         frontProcessing = true
@@ -148,7 +169,8 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         // 相机在平面哪一侧
         let camSide: Float = simd_dot(-planeOrigin, planeN) >= 0 ? 1 : -1
         let enter = max(touchEnter, 0.0008)
-        let bandTop = enter + 0.020          // 只认贴着平面 2cm 以内的接触层
+        let bandTop = enter + max(frontZoneDepth, 0.02)  // 检测区域：屏幕平面前 enter~enter+zone 厚度的空间
+        let uu = simd_dot(planeU, planeU), vv = simd_dot(planeV, planeV)
 
         CVPixelBufferLockBaseAddress(depthMap, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
@@ -171,14 +193,19 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
                 let ny = (Float(y) + 0.5) / Float(dh)
                 let w = frontUnproject(nx: nx, ny: ny, d: d)
                 let s = simd_dot(w - planeOrigin, planeN) * camSide
-                if s > enter && s < bandTop { mask[gy * gw + gx] = true }
+                if s > enter && s < bandTop {
+                    let a0 = simd_dot(w - planeOrigin, planeU) / uu
+                    let b0 = simd_dot(w - planeOrigin, planeV) / vv
+                    if a0 > -0.03 && a0 < 1.03 && b0 > -0.03 && b0 < 1.03 {
+                        mask[gy * gw + gx] = true
+                    }
+                }
             }
         }
         // 连通域（4 邻域）
         var visited = [Bool](repeating: false, count: gw * gh)
         struct Blob { var world: simd_float3; var x: Float; var y: Float; var area: Int }
         var blobs: [Blob] = []
-        let uu = simd_dot(planeU, planeU), vv = simd_dot(planeV, planeV)
         for start in 0..<(gw * gh) where mask[start] && !visited[start] {
             var stack = [start]
             visited[start] = true
@@ -207,7 +234,7 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
                     if mask[ni] && !visited[ni] { visited[ni] = true; stack.append(ni) }
                 }
             }
-            guard area >= 2, area <= 260 else { continue }
+            guard area >= 2, area <= 700 else { continue }
             let f = Float(area)
             var x = sumA / f, y = sumB / f
             if flipX { x = 1 - x }
@@ -261,7 +288,7 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         downFingers = newDown
         DispatchQueue.main.async {
             self.candidateViews = []
-            self.debugInfo = out.isEmpty ? "深度触控：无接触（贴近屏幕 2cm 内才算）" : "深度触控：\(out.count) 指接触"
+            self.debugInfo = out.isEmpty ? "深度触控：检测区域内无物体" : "深度触控：\(out.count) 个物体在检测区域"
         }
         emit(fingers: out)
     }
@@ -330,6 +357,164 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
             }
         }
         return nil
+    }
+
+        // MARK: - 联合标定：电脑显示全屏纯白，手机自动识别屏幕平面和四角
+
+    func sendPattern(on: Bool) {
+        let payload: [String: Any] = [
+            "t": Int(Date().timeIntervalSince1970 * 1000),
+            "cmd": "pattern",
+            "on": on
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload) {
+            udp.send(data, host: host, port: UInt16(port))
+        }
+    }
+
+    func startJointCalibration() {
+        frontTracks = []
+        cornerWorld = []
+        calibProgress = 0
+        calibrated = false
+        adjustMode = false
+        clearPlanePreview()
+        frontJointActive = true
+        frontJointStart = CACurrentMediaTime()
+        frontJointLastTry = 0
+        status = "正在让电脑显示全屏纯白画面…"
+        sendPattern(on: true)
+    }
+
+    func cancelJointCalibration() {
+        frontJointActive = false
+        sendPattern(on: false)
+        status = "已取消联合标定"
+    }
+
+    /// 从彩色帧找白色屏幕区域 → 深度反投影 → 拟合屏幕平面 → 求四角（保持电脑屏幕比例）
+    func detectFrontScreen(pixelBuffer: CVPixelBuffer, depthMap: CVPixelBuffer) -> Bool {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        let vw = CVPixelBufferGetWidth(pixelBuffer)
+        let vh = CVPixelBufferGetHeight(pixelBuffer)
+        let dw = CVPixelBufferGetWidth(depthMap)
+        let dh = CVPixelBufferGetHeight(depthMap)
+        guard let vbase = CVPixelBufferGetBaseAddress(pixelBuffer),
+              let dbase = CVPixelBufferGetBaseAddress(depthMap) else { return false }
+        if frontSize == .zero { frontSize = CGSize(width: dw, height: dh) }
+        if frontIntrinsics.cx == 0 { frontSetupIntrinsics(width: dw, height: dh) }
+        let vbpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let dbpr = CVPixelBufferGetBytesPerRow(depthMap)
+
+        var pts: [simd_float3] = []
+        let step = 4
+        var whiteCount = 0
+        var total = 0
+        var gy = step / 2
+        while gy < vh {
+            let row = vbase.advanced(by: gy * vbpr)
+            var gx = step / 2
+            while gx < vw {
+                total += 1
+                let px = row.advanced(by: gx * 4).assumingMemoryBound(to: UInt8.self)
+                let b = Int(px[0]), g = Int(px[1]), r = Int(px[2])
+                let luma = (r * 299 + g * 587 + b * 114) / 1000
+                let mx = max(r, max(g, b)), mn = min(r, min(g, b))
+                if luma > 185 && mx - mn < 45 {
+                    whiteCount += 1
+                    let nx = (Float(gx) + 0.5) / Float(vw)
+                    let ny = (Float(gy) + 0.5) / Float(vh)
+                    let dx = min(dw - 1, Int(nx * Float(dw)))
+                    let dy = min(dh - 1, Int(ny * Float(dh)))
+                    let dp = dbase.advanced(by: dy * dbpr + dx * 4).assumingMemoryBound(to: Float32.self)
+                    let d = dp.pointee
+                    if d.isFinite && d > 0.08 && d < 3.0 {
+                        pts.append(frontUnproject(nx: nx, ny: ny, d: d))
+                    }
+                }
+                gx += step
+            }
+            gy += step
+        }
+        guard whiteCount > max(60, total / 100), pts.count > 80 else { return false }
+
+        // 1) 质心 + 协方差
+        var c = simd_float3(0, 0, 0)
+        for p in pts { c += p }
+        c /= Float(pts.count)
+        var cov = [[Float]](repeating: [Float](repeating: 0, count: 3), count: 3)
+        for p in pts {
+            let d = p - c
+            let v = [d.x, d.y, d.z]
+            for i in 0..<3 { for j in 0..<3 { cov[i][j] += v[i] * v[j] } }
+        }
+        let n0 = Float(pts.count)
+        for i in 0..<3 { for j in 0..<3 { cov[i][j] /= n0 } }
+        // 2) 最小特征向量 = 平面法线（对 trace*I - cov 做幂迭代）
+        let tr = cov[0][0] + cov[1][1] + cov[2][2]
+        var a = [[Float]](repeating: [Float](repeating: 0, count: 3), count: 3)
+        for i in 0..<3 { for j in 0..<3 { a[i][j] = (i == j ? tr : 0) - cov[i][j] } }
+        var nv = simd_float3(1, 0.3, 0.2)
+        for _ in 0..<40 {
+            let x = a[0][0] * nv.x + a[0][1] * nv.y + a[0][2] * nv.z
+            let y = a[1][0] * nv.x + a[1][1] * nv.y + a[1][2] * nv.z
+            let z = a[2][0] * nv.x + a[2][1] * nv.y + a[2][2] * nv.z
+            let ln = sqrt(x * x + y * y + z * z)
+            if ln < 1e-9 { break }
+            nv = simd_float3(x / ln, y / ln, z / ln)
+        }
+        guard simd_length(nv) > 0.5 else { return false }
+        // 法线朝向相机
+        if simd_dot(nv, -c) < 0 { nv = -nv }
+
+        // 3) 屏幕平面内的横/纵轴：尽量贴近图像的右/下方向
+        let camX = simd_float3(1, 0, 0)
+        let camY = simd_float3(0, 1, 0)
+        var e1 = camX - nv * simd_dot(camX, nv)
+        if simd_length(e1) < 0.2 { e1 = camY - nv * simd_dot(camY, nv) }
+        e1 = simd_normalize(e1)
+        var e2 = simd_normalize(simd_cross(nv, e1))
+        if simd_dot(e2, camY) < 0 { e2 = -e2 }
+        if simd_dot(simd_cross(e1, e2), nv) < 0 { e2 = -e2 }
+
+        // 4) 投影范围（取 0.5%~99.5% 分位抗噪）
+        var as_[Float] = [], bs_: [Float] = []
+        as_.reserveCapacity(pts.count); bs_.reserveCapacity(pts.count)
+        for p in pts {
+            let d = p - c
+            as_.append(simd_dot(d, e1))
+            bs_.append(simd_dot(d, e2))
+        }
+        as_.sort(); bs_.sort()
+        let lo = max(0, Int(Float(as_.count) * 0.005))
+        let hi = min(as_.count - 1, Int(Float(as_.count) * 0.995))
+        let a0 = as_[lo], a1 = as_[hi]
+        let b0 = bs_[lo], b1 = bs_[hi]
+        guard a1 - a0 > 0.05, b1 - b0 > 0.03 else { return false }
+        // 屏幕横屏：宽应大于高；若明显颠倒就交换 e1/e2
+        var e1f = e1, e2f = e2, aa0 = a0, aa1 = a1, bb0 = b0, bb1 = b1
+        if screenW >= screenH && (a1 - a0) < (b1 - b0) {
+            e1f = e2; e2f = -e1
+            aa0 = b0; aa1 = b1; bb0 = -a1; bb1 = -a0
+        }
+        let tl = c + e1f * aa0 + e2f * bb0
+        let tr = c + e1f * aa1 + e2f * bb0
+        let bl = c + e1f * aa0 + e2f * bb1
+        let br = c + e1f * aa1 + e2f * bb1
+        sendPattern(on: false)
+        let wcm = simd_length(tr - tl) * 100
+        let hcm = simd_length(bl - tl) * 100
+        DispatchQueue.main.async {
+            self.cornerWorld = [tl, tr, bl, br]
+            self.adjustBase = self.cornerWorld
+            self.frontJointActive = false
+            self.finishCalibration()
+            self.status = String(format: "联合标定完成：%.0f×%.0f cm；检测区域 %.0f~%.0f cm 厚",
+                                 wcm, hcm, self.touchEnter * 100,
+                                 (self.touchEnter + self.frontZoneDepth) * 100)
+        }
+        return true
     }
 
     // MARK: - 前置标定点击

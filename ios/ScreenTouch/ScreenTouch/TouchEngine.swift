@@ -66,9 +66,9 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             if !initializing { UserDefaults.standard.set(useFrontCamera, forKey: "useFrontCamera") }
             if !initializing && useFrontCamera != oldValue {
                 if useFrontCamera {
-                    // 前置原深感精度高，默认 1mm 阈值
-                    touchEnter = 0.001
-                    touchExit = 0.002
+                    // 前置侧放：检测区域从屏幕平面前 5mm 开始，厚度 15cm
+                    touchEnter = 0.005
+                    touchExit = 0.010
                     if !frontRunning { startFrontCV() } else { restartSession() }
                 } else {
                     touchEnter = 0.015
@@ -117,6 +117,13 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     var frontDepthOut: AVCaptureDepthDataOutput?
     struct FrontTrack { var id: Int; var world: simd_float3; var x: Float; var y: Float; var firstSeen: TimeInterval; var lastSeen: TimeInterval }
     var frontTracks: [FrontTrack] = []
+    @Published var frontJointActive = false
+    var frontJointStart: TimeInterval = 0
+    var frontJointLastTry: TimeInterval = 0
+    var frontJointBuffer: CVPixelBuffer?
+    @Published var frontZoneDepth: Float = 0.15 {
+        didSet { if !initializing { UserDefaults.standard.set(frontZoneDepth, forKey: "frontZoneDepth") } }
+    }
 
     var host: String {
         didSet { UserDefaults.standard.set(host, forKey: "host") }
@@ -186,8 +193,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         if d.object(forKey: "touchEnter") != nil { touchEnter = Float(d.double(forKey: "touchEnter")) }
         if d.object(forKey: "touchExit") != nil { touchExit = Float(d.double(forKey: "touchExit")) }
         // 防御：历史版本可能存过 0/非法值，恢复默认
-        if !(touchEnter >= 0.004 && touchEnter <= 0.2) { touchEnter = 0.015 }
-        if !(touchExit >= 0.008 && touchExit <= 0.3) { touchExit = 0.035 }
+        if !(touchEnter >= 0.0008 && touchEnter <= 0.2) { touchEnter = 0.015 }
+        if !(touchExit >= 0.001 && touchExit <= 0.3) { touchExit = 0.035 }
         if touchExit < touchEnter { touchExit = max(0.035, touchEnter * 1.5) }
         if d.object(forKey: "sendEnabled") != nil { sendEnabled = d.bool(forKey: "sendEnabled") }
         if d.object(forKey: "highPrecision") != nil { highPrecision = d.bool(forKey: "highPrecision") }
@@ -199,6 +206,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         if !(minConfidence >= 0.15 && minConfidence <= 0.95) { minConfidence = 0.40 }
         if d.object(forKey: "screenW") != nil { screenW = d.integer(forKey: "screenW") }
         if d.object(forKey: "screenH") != nil { screenH = d.integer(forKey: "screenH") }
+        if d.object(forKey: "frontZoneDepth") != nil { frontZoneDepth = Float(d.double(forKey: "frontZoneDepth")) }
+        if !(frontZoneDepth >= 0.02 && frontZoneDepth <= 0.4) { frontZoneDepth = 0.15 }
         if screenW < 100 { screenW = 2880 }
         if screenH < 100 { screenH = 1800 }
         for _ in 0..<10 {
@@ -331,6 +340,10 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func beginCalibration() {
+        if useFrontCamera {
+            if frontJointActive { cancelJointCalibration() } else { startJointCalibration() }
+            return
+        }
         if useFrontCamera && !frontRunning { startFrontCV() }
         frontTracks = []
         cornerWorld = []
