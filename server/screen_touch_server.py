@@ -547,7 +547,7 @@ button:disabled{background:#555} input[type=range]{width:150px;vertical-align:mi
 <b>点云 + 贴图选屏幕</b><br>
 1. 拖动旋转 · 滚轮缩放 · <b>WASD 移动摄像机</b><br>
 2. 依次点屏幕点云上的 <span style="color:#ff0">3 个点</span> 确定屏幕平面<br>
-3. 出现长方形后：拖内部移动，拖黄色角缩放（比例锁定电脑屏幕）<br>
+3. 出现长方形后：拖内部移动，<b>Shift+拖动 / Q E 前后移动选区</b>，拖黄色角缩放（比例锁定电脑屏幕）<br>
 <div class="row">起点 <input id="enter" type="range" min="0" max="50" step="1" value="5"><span id="enterv">5</span> mm
 厚度 <input id="zone" type="range" min="2" max="200" step="1" value="20"><span id="zonev">20</span> mm</div>
 <div class="row"><button id="reset">重选平面</button><button id="ok" disabled>确认屏幕（厚度=检测厚度）</button><button id="mirror">画面镜像：开</button></div>
@@ -582,14 +582,22 @@ function invRot(v){const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp
  const x=cy*x1-sy*z1, z=sy*x1+cy*z1;
  return [x,y,z];}
 const keys={};
-addEventListener('keydown',e=>{const k=e.key.toLowerCase();if('wasd'.includes(k)){keys[k]=true;e.preventDefault();}});
-addEventListener('keyup',e=>{const k=e.key.toLowerCase();if('wasd'.includes(k)){keys[k]=false;}});
+addEventListener('keydown',e=>{const k=e.key.toLowerCase();if('wasdq e'.replace(' ','').includes(k)){keys[k]=true;e.preventDefault();}});
+addEventListener('keyup',e=>{const k=e.key.toLowerCase();if('wasdq e'.replace(' ','').includes(k)){keys[k]=false;}});
 function moveCamera(){
  const step=Math.max(0.004,dist*0.018);
  if(keys['w']){const d=invRot([0,0,step]);center=[center[0]+d[0],center[1]+d[1],center[2]+d[2]];}
  if(keys['s']){const d=invRot([0,0,-step]);center=[center[0]+d[0],center[1]+d[1],center[2]+d[2]];}
  if(keys['a']){const d=invRot([-step,0,0]);center=[center[0]+d[0],center[1]+d[1],center[2]+d[2]];}
  if(keys['d']){const d=invRot([step,0,0]);center=[center[0]+d[0],center[1]+d[1],center[2]+d[2]];}
+ if(rect){
+  const nstep=Math.max(0.005,rect.hw*0.02);
+  let N=rect.N; if(V.dot(N,V.mul(rect.C,-1))<0)N=V.mul(N,-1);
+  if(keys['q']||keys['e']){
+   const dir=(keys['q']?1:-1)*nstep;
+   rect.C=V.add(rect.C,V.mul(N,dir));
+  }
+ }
 }
 function project(p){const r=rot(p);const d=dist+r[2]; // 相机在 (0,0,-dist) 朝 +z
  if(d<=0.03)return null; const f=Math.min(innerWidth,innerHeight)*0.85;
@@ -616,33 +624,14 @@ function draw(){
  moveCamera();
  const W=innerWidth,H=innerHeight;ctx.fillStyle='#111';ctx.fillRect(0,0,W,H);
  const f=Math.min(W,H)*0.85;
- // 面建模 + 贴图：相邻深度格连成四边形着色
- if(grid&&gw>1&&gh>1){
-  const proj=pts.map(p=>{const r=rot(p);const d=dist+r[2];if(d<=0.03)return null;
-   return [W/2+f*r[0]/d, H/2-f*r[1]/d, d];});
-  // idx map: grid index -> project index
-  const pid=new Int32Array(grid.length).fill(-1);
-  for(let i=0,j=0;i<grid.length;i++){if(grid[i]){pid[i]=j++;}}
-  const quads=[];
-  for(let y=0;y<gh-1;y++)for(let x=0;x<gw-1;x++){
-   const i0=y*gw+x,i1=i0+1,i2=i0+gw,i3=i2+1;
-   const a=pid[i0],b=pid[i1],c=pid[i2],d=pid[i3];
-   if(a<0||b<0||c<0||d<0)continue;
-   const qa=proj[a],qb=proj[b],qc=proj[c],qd=proj[d];
-   if(!qa||!qb||!qc||!qd)continue;
-   // 深度差太大不连面（避免跨物体拉丝）
-   const dmin=Math.min(qa[2],qb[2],qc[2],qd[2]),dmax=Math.max(qa[2],qb[2],qc[2],qd[2]);
-   if(dmax-dmin>0.08)continue;
-   const p0=grid[i0],p1=grid[i1],p2=grid[i2],p3=grid[i3];
-   const u=(p0[3]+p1[3]+p2[3]+p3[3])/4, v=(p0[4]+p1[4]+p2[4]+p3[4])/4;
-   let col=textureColor(u,v); if(!col)col=[120,180,220];
-   quads.push([qa,qb,qd,qc,(qa[2]+qb[2]+qc[2]+qd[2])/4,col]);
-  }
-  quads.sort((a,b)=>b[4]-a[4]);
-  for(const q of quads){
-   ctx.fillStyle='rgb('+q[5][0]+','+q[5][1]+','+q[5][2]+')';
-   ctx.beginPath();ctx.moveTo(q[0][0],q[0][1]);ctx.lineTo(q[1][0],q[1][1]);ctx.lineTo(q[2][0],q[2][1]);ctx.lineTo(q[3][0],q[3][1]);ctx.closePath();ctx.fill();
-  }
+ // 点云 + 贴图着色
+ if(pts.length){
+  const buf=[];for(const p of pts){const r=rot(p);const d=dist+r[2];if(d<=0.03)continue;
+   const sx=W/2+f*r[0]/d, sy=H/2-f*r[1]/d;
+   let col=textureColor(p[3],p[4]);if(!col)col=[120,180,220];
+   buf.push([sx,sy,d,col]);}
+  buf.sort((a,b)=>b[2]-a[2]);
+  for(const q of buf){ctx.fillStyle='rgb('+q[3][0]+','+q[3][1]+','+q[3][2]+')';const s=Math.max(2,Math.min(5,4.5*0.5/q[2]));ctx.fillRect(q[0]-s/2,q[1]-s/2,s,s);}
  }
  // 已点的平面点
  for(const p of planePts){const q=project(p);if(!q)continue;ctx.beginPath();ctx.arc(q[0],q[1],6,0,7);ctx.fillStyle='#0f0';ctx.fill();}
@@ -691,7 +680,12 @@ cv.onmousedown=e=>{lastX=e.clientX;lastY=e.clientY;downMoved=0;drag=null;
 addEventListener('mouseup',()=>{drag=null;});
 cv.onmousemove=e=>{if(!drag)return;const dx=e.clientX-lastX,dy=e.clientY-lastY;lastX=e.clientX;lastY=e.clientY;downMoved+=Math.abs(dx)+Math.abs(dy);
  if(drag.mode==='orbit'){yaw+=dx*0.008;pitch=Math.max(-1.5,Math.min(1.5,pitch+dy*0.008));}
- else if(drag.mode==='move'&&rect){
+ else if(drag.mode==='move'&&rect&&e.shiftKey){
+  // Shift+拖动：沿屏幕法线前后移动选区
+  const C=rect.C;
+  let N=rect.N; if(V.dot(N,V.mul(C,-1))<0)N=V.mul(N,-1);
+  rect.C=V.add(C,V.mul(N,-dy*Math.max(0.0008,rect.hw*0.004)));
+ } else if(drag.mode==='move'&&rect){
   // 屏幕像素位移映射到屏幕平面 U/V 方向
   const C=rect.C,step=Math.max(0.02,rect.hw*0.2);
   const q0=project(C),qu=project(V.add(C,V.mul(rect.U,step))),qv=project(V.add(C,V.mul(rect.V,step)));
