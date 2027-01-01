@@ -603,24 +603,46 @@ let mirrorTex=true;
 function textureColor(u,v){if(mirrorTex)u=1-u;if(!texReady)return null;const x=Math.max(0,Math.min(texW-1,Math.floor(u*texW)));
  const y=Math.max(0,Math.min(texH-1,Math.floor(v*texH)));const d=texCtx.getImageData(x,y,1,1).data;return [d[0],d[1],d[2]];}
 function refreshImg(){const im=new Image();im.onload=()=>{imgEl.src=im.src;};im.src='/preview.jpg?t='+Date.now();}
+let grid=null, gw=0, gh=0;
+function rebuildPts(){pts=[];if(!grid)return;for(const c of grid){if(c)pts.push(c);}}
 function loadCloud(){fetch('/cloud').then(r=>r.json()).then(d=>{
- if(d.pts&&d.pts.length){pts=d.pts;cloudTs=Date.now();if(!fitted)fitCloud();if(d.ratio&&rect===null&&!rect)window.screenRatio=d.ratio;window.screenRatio=d.ratio||window.screenRatio||1.6;}
+ if(d.cells&&d.cells.length){grid=d.cells;gw=d.gw;gh=d.gh;rebuildPts();cloudTs=Date.now();
+  if(!fitted)fitCloud();window.screenRatio=d.ratio||window.screenRatio||1.6;}
 }).catch(()=>{});
- document.getElementById('st').textContent=pts.length?('点云 '+pts.length+' 点 · 贴图'+(texReady?'已加载':'加载中')):'等手机发数据（前置模式）…';}
+ document.getElementById('st').textContent=pts.length?('面建模 '+pts.length+' 点 · 贴图'+(texReady?'已加载':'加载中')):'等手机发数据（前置模式）…';}
 setInterval(loadCloud,1000);setInterval(refreshImg,900);setInterval(fitTexture,600);refreshImg();loadCloud();
 
 function draw(){
  moveCamera();
  const W=innerWidth,H=innerHeight;ctx.fillStyle='#111';ctx.fillRect(0,0,W,H);
  const f=Math.min(W,H)*0.85;
- // 点云（按贴图/深度着色）
- if(pts.length){
-  const buf=[];for(const p of pts){const r=rot(p);const d=dist+r[2];if(d<=0.03)continue;
-   const sx=W/2+f*r[0]/d, sy=H/2-f*r[1]/d;
-   let col=textureColor(p[3],p[4]);if(!col)col=[120,180,220];
-   buf.push([sx,sy,d,col]);}
-  buf.sort((a,b)=>b[2]-a[2]);
-  for(const q of buf){ctx.fillStyle='rgb('+q[3][0]+','+q[3][1]+','+q[3][2]+')';const s=Math.max(1.6,Math.min(4,3.2*0.5/q[2]));ctx.fillRect(q[0]-s/2,q[1]-s/2,s,s);}
+ // 面建模 + 贴图：相邻深度格连成四边形着色
+ if(grid&&gw>1&&gh>1){
+  const proj=pts.map(p=>{const r=rot(p);const d=dist+r[2];if(d<=0.03)return null;
+   return [W/2+f*r[0]/d, H/2-f*r[1]/d, d];});
+  // idx map: grid index -> project index
+  const pid=new Int32Array(grid.length).fill(-1);
+  for(let i=0,j=0;i<grid.length;i++){if(grid[i]){pid[i]=j++;}}
+  const quads=[];
+  for(let y=0;y<gh-1;y++)for(let x=0;x<gw-1;x++){
+   const i0=y*gw+x,i1=i0+1,i2=i0+gw,i3=i2+1;
+   const a=pid[i0],b=pid[i1],c=pid[i2],d=pid[i3];
+   if(a<0||b<0||c<0||d<0)continue;
+   const qa=proj[a],qb=proj[b],qc=proj[c],qd=proj[d];
+   if(!qa||!qb||!qc||!qd)continue;
+   // 深度差太大不连面（避免跨物体拉丝）
+   const dmin=Math.min(qa[2],qb[2],qc[2],qd[2]),dmax=Math.max(qa[2],qb[2],qc[2],qd[2]);
+   if(dmax-dmin>0.08)continue;
+   const p0=grid[i0],p1=grid[i1],p2=grid[i2],p3=grid[i3];
+   const u=(p0[3]+p1[3]+p2[3]+p3[3])/4, v=(p0[4]+p1[4]+p2[4]+p3[4])/4;
+   let col=textureColor(u,v); if(!col)col=[120,180,220];
+   quads.push([qa,qb,qd,qc,(qa[2]+qb[2]+qc[2]+qd[2])/4,col]);
+  }
+  quads.sort((a,b)=>b[4]-a[4]);
+  for(const q of quads){
+   ctx.fillStyle='rgb('+q[5][0]+','+q[5][1]+','+q[5][2]+')';
+   ctx.beginPath();ctx.moveTo(q[0][0],q[0][1]);ctx.lineTo(q[1][0],q[1][1]);ctx.lineTo(q[2][0],q[2][1]);ctx.lineTo(q[3][0],q[3][1]);ctx.closePath();ctx.fill();
+  }
  }
  // 已点的平面点
  for(const p of planePts){const q=project(p);if(!q)continue;ctx.beginPath();ctx.arc(q[0],q[1],6,0,7);ctx.fillStyle='#0f0';ctx.fill();}
@@ -693,22 +715,40 @@ function buildRect(){
  const A=planePts[0],B=planePts[1],C=planePts[2];
  let N=V.norm(V.cross(V.sub(B,A),V.sub(C,A)));
  if(V.len(N)<0.1){planePts=[];return;}
- // 初始 U 取相机 x 在平面上的投影
- let U=V.sub([1,0,0],V.mul(N,V.dot(N,[1,0,0])));
- if(V.len(U)<0.15)U=V.sub([0,1,0],V.mul(N,V.dot(N,[0,1,0])));
- U=V.norm(U);let Vv=V.norm(V.cross(N,U));
+ // 临时平面基
+ let T1=V.sub([1,0,0],V.mul(N,V.dot(N,[1,0,0])));
+ if(V.len(T1)<0.15)T1=V.sub([0,1,0],V.mul(N,V.dot(N,[0,1,0])));
+ T1=V.norm(T1);let T2=V.norm(V.cross(N,T1));
+ // 收集平面附近点云
+ const planeList=[];
+ for(const p of pts){const rel=V.sub(p,A);if(Math.abs(V.dot(rel,N))<0.025){planeList.push([V.dot(rel,T1),V.dot(rel,T2)]);}}
+ // 用平面内点云 PCA 找屏幕长轴（自动横/竖）
+ let ang=0;
+ if(planeList.length>12){
+  let mx=0,my=0;for(const q of planeList){mx+=q[0];my+=q[1];}mx/=planeList.length;my/=planeList.length;
+  let cxx=0,cyy=0,cxy=0;for(const q of planeList){const dx=q[0]-mx,dy=q[1]-my;cxx+=dx*dx;cyy+=dy*dy;cxy+=dx*dy;}
+  ang=0.5*Math.atan2(2*cxy,cxx-cyy);
+ }
+ const longAxis=V.norm(V.add(V.mul(T1,Math.cos(ang)),V.mul(T2,Math.sin(ang))));
+ const shortAxis=V.norm(V.cross(N,longAxis));
+ // 横屏：宽沿长轴；竖屏：宽沿短轴
+ let U,Vv;
+ if((window.screenRatio||1.6)>=1){U=longAxis;Vv=shortAxis;}else{U=shortAxis;Vv=longAxis;}
+ // U 朝相机右边（x>0），V 朝下（y>0）
+ if(U[0]<0)U=V.mul(U,-1);
  if(Vv[1]<0)Vv=V.mul(Vv,-1);
- // 找平面附近点云范围
- let minU=1e9,maxU=-1e9,minV=1e9,maxV=-1e9,cnt=0;
- const base=A;
- for(const p of pts){const rel=V.sub(p,base);if(Math.abs(V.dot(rel,N))<0.02){const u=V.dot(rel,U),v=V.dot(rel,Vv);
-  if(u<minU)minU=u;if(u>maxU)maxU=u;if(v<minV)minV=v;if(v>maxV)maxV=v;cnt++;}}
+ // 范围
+ let minU=1e9,maxU=-1e9,minV=1e9,maxV=-1e9;
+ for(const p of pts){const rel=V.sub(p,A);if(Math.abs(V.dot(rel,N))<0.025){const u=V.dot(rel,U),v=V.dot(rel,Vv);
+  if(u<minU)minU=u;if(u>maxU)maxU=u;if(v<minV)minV=v;if(v>maxV)maxV=v;}}
  let cu=0,cv=0,hw=0.25;
- if(cnt>8&&(maxU-minU)>0.08&&(maxV-minV)>0.05){cu=(minU+maxU)/2;cv=(minV+maxV)/2;
-  hw=Math.max((maxU-minU)/2,(maxV-minV)/2*window.screenRatio);hw=Math.min(Math.max(hw,0.05),2.5);}
- else {cu=V.dot(V.sub(B,base),U)/2;cv=0;}
- const Cc=V.add(base,V.add(V.mul(U,cu),V.mul(Vv,cv)));
- rect={C:Cc,U:U,V:Vv,N:N,hw:hw,hh:hw/window.screenRatio,ratio:window.screenRatio||1.6};
+ const ratio=window.screenRatio||1.6;
+ if(minU<maxU&&(maxU-minU)>0.08&&(maxV-minV)>0.05){
+  cu=(minU+maxU)/2;cv=(minV+maxV)/2;
+  hw=Math.max((maxU-minU)/2, (maxV-minV)/2*ratio);hw=Math.min(Math.max(hw,0.05),2.5);
+ } else { cu=V.dot(V.sub(B,A),U)/2; }
+ const Cc=V.add(A,V.add(V.mul(U,cu),V.mul(Vv,cv)));
+ rect={C:Cc,U:U,V:Vv,N:N,hw:hw,hh:hw/ratio,ratio:ratio};
  document.getElementById('ok').disabled=false;
  document.getElementById('st').textContent='长方形已生成：拖内部移动 / 拖黄角缩放 / 调厚度后确认';
 }
@@ -726,201 +766,32 @@ document.getElementById('ok').onclick=()=>{if(!rect)return;
 
 
 def build_textured_cloud():
-    """深度网格反投影成点云，附带贴图 uv（指向 /preview.jpg 的旋转后画面）。"""
+    """深度网格反投影成面建模网格（每格 3D 点 + 贴图 uv，无效为 None）。"""
+    ratio = float(UDP_SOCK.get("w", 1920)) / max(1.0, float(UDP_SOCK.get("h", 1080)))
     arr = DEPTH["arr"]
     if arr is None:
-        return {"pts": [], "ratio": float(UDP_SOCK.get("w", 16)) / max(1.0, float(UDP_SOCK.get("h", 10)))}
+        return {"gw": 0, "gh": 0, "cells": [], "ratio": ratio,
+                "w": UDP_SOCK.get("w", 1920), "h": UDP_SOCK.get("h", 1080)}
     gw, gh = DEPTH["gw"], DEPTH["gh"]
-    out = []
+    cells = []
     for gy in range(gh):
         ny = (gy + 0.5) / gh
         base = gy * gw
         for gx in range(gw):
             d = arr[base + gx]
             if d <= 0.05:
+                cells.append(None)
                 continue
             nx = (gx + 0.5) / gw
             w = depth_unproject(d, nx, ny)
             if w is None:
+                cells.append(None)
                 continue
-            # 原始横向归一化 (nx,ny) → 顺时针转 90° 后的预览图 uv
             u = 1.0 - ny
             v = nx
-            out.append([round(w[0], 4), round(w[1], 4), round(w[2], 4), round(u, 4), round(v, 4)])
-    return {"pts": out,
-            "ratio": float(UDP_SOCK.get("w", 1920)) / max(1.0, float(UDP_SOCK.get("h", 1080))),
+            cells.append([round(w[0], 4), round(w[1], 4), round(w[2], 4), round(u, 4), round(v, 4)])
+    return {"gw": gw, "gh": gh, "cells": cells, "ratio": ratio,
             "w": UDP_SOCK.get("w", 1920), "h": UDP_SOCK.get("h", 1080)}
-
-
-def set_screen_from_corners(corners):
-    """用四角 3D 点建立屏幕平面（按电脑屏幕比例矫正）。"""
-    p0, p1, p2, p3 = corners
-    ratio = max(0.1, float(UDP_SOCK.get("w", 1920)) / max(1.0, float(UDP_SOCK.get("h", 1080))))
-    u = _sub(p1, p0)
-    v = _sub(p2, p0)
-    w = (sum(x*x for x in u) ** 0.5 + sum(x*x for x in _sub(p3, p2)) ** 0.5) / 2
-    h = (sum(x*x for x in v) ** 0.5 + sum(x*x for x in _sub(p3, p1)) ** 0.5) / 2
-    if w < 0.02 or h < 0.02:
-        raise ValueError("四角太近，重新选")
-    c = ((p0[0]+p1[0]+p2[0]+p3[0]) / 4, (p0[1]+p1[1]+p2[1]+p3[1]) / 4, (p0[2]+p1[2]+p2[2]+p3[2]) / 4)
-    eu = _norm(_sub(p1, p0))
-    n = _norm(_cross(_sub(p1, p0), _sub(p2, p0)))
-    ev = _norm(_cross(n, eu))
-    if _dot(ev, _sub(p2, p0)) < 0:
-        ev = (-ev[0], -ev[1], -ev[2])
-    hw = w / 2
-    hh = (w / ratio) / 2
-    tl = (c[0] - eu[0]*hw - ev[0]*hh, c[1] - eu[1]*hw - ev[1]*hh, c[2] - eu[2]*hw - ev[2]*hh)
-    tr = (c[0] + eu[0]*hw - ev[0]*hh, c[1] + eu[1]*hw - ev[1]*hh, c[2] + eu[2]*hw - ev[2]*hh)
-    bl = (c[0] - eu[0]*hw + ev[0]*hh, c[1] - eu[1]*hw + ev[1]*hh, c[2] - eu[2]*hw + ev[2]*hh)
-    planeU = _sub(tr, tl)
-    planeV = _sub(bl, tl)
-    planeN = _norm(_cross(planeU, planeV))
-    camSide = 1.0 if _dot((-tl[0], -tl[1], -tl[2]), planeN) >= 0 else -1.0
-    SCREEN.update({"origin": tl, "u": planeU, "v": planeV, "n": planeN,
-                   "uu": _dot(planeU, planeU), "vv": _dot(planeV, planeV),
-                   "camSide": camSide, "selected": True})
-    TRACKS.clear()
-    print("✓ 屏幕已锁定：屏幕 %.0f×%.0f cm" % (
-        (sum(x*x for x in planeU) ** 0.5)*100, (sum(x*x for x in planeV) ** 0.5)*100), flush=True)
-
-
-def detect_loop():
-    """纯服务端处理：拿手机发来的深度网格做检测区域聚类，算出触点直接注入。"""
-    while True:
-        time.sleep(1.0 / 30.0)
-        try:
-            if not SCREEN["selected"] or DEPTH["arr"] is None or STATE["inj"] is None:
-                continue
-            if time.time() - DEPTH["ts"] > 0.5:
-                if TRACKS:
-                    STATE["inj"].apply([])
-                    TRACKS.clear()
-                continue
-            arr = DEPTH["arr"]
-            gw, gh = DEPTH["gw"], DEPTH["gh"]
-            O, U, V, N = SCREEN["origin"], SCREEN["u"], SCREEN["v"], SCREEN["n"]
-            uu, vv, camSide = SCREEN["uu"], SCREEN["vv"], SCREEN["camSide"]
-            enter, zone = STATE["enter"], STATE["zone"]
-            top = enter + zone
-            mask = [False] * (gw * gh)
-            for gy in range(gh):
-                ny = (gy + 0.5) / gh
-                base = gy * gw
-                for gx in range(gw):
-                    d = arr[base + gx]
-                    if d <= 0.05:
-                        continue
-                    nx = (gx + 0.5) / gw
-                    w = depth_unproject(d, nx, ny)
-                    if w is None:
-                        continue
-                    rel = _sub(w, O)
-                    sd = _dot(rel, N) * camSide
-                    if sd <= enter or sd >= top:
-                        continue
-                    a = _dot(rel, U) / uu
-                    b = _dot(rel, V) / vv
-                    if -0.02 <= a <= 1.02 and -0.02 <= b <= 1.02:
-                        mask[base + gx] = True
-            seen = bytearray(gw * gh)
-            blobs = []
-            for idx in range(gw * gh):
-                if not mask[idx] or seen[idx]:
-                    continue
-                stack = [idx]
-                seen[idx] = 1
-                pts = []
-                while stack:
-                    cur = stack.pop()
-                    cy = cur // gw
-                    cx = cur % gw
-                    pts.append((cx, cy))
-                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                        nx2, ny2 = cx + dx, cy + dy
-                        if 0 <= nx2 < gw and 0 <= ny2 < gh:
-                            ni = ny2 * gw + nx2
-                            if mask[ni] and not seen[ni]:
-                                seen[ni] = 1
-                                stack.append(ni)
-                if not (1 <= len(pts) <= 500):
-                    continue
-                sx = sy = sz = 0.0
-                sa = sb = 0.0
-                nvalid = 0
-                for cx, cy in pts:
-                    d = arr[cy * gw + cx]
-                    nx = (cx + 0.5) / gw
-                    ny = (cy + 0.5) / gh
-                    w = depth_unproject(d, nx, ny)
-                    if w is None:
-                        continue
-                    sx += w[0]; sy += w[1]; sz += w[2]
-                    rel = _sub(w, O)
-                    sa += _dot(rel, U) / uu
-                    sb += _dot(rel, V) / vv
-                    nvalid += 1
-                if nvalid == 0:
-                    continue
-                world = (sx / nvalid, sy / nvalid, sz / nvalid)
-                a = sa / nvalid
-                b = sb / nvalid
-                if DEPTH.get("flipX", True):
-                    a = 1.0 - a
-                if DEPTH.get("flipY", True):
-                    b = 1.0 - b
-                a = min(max(a, 0.0), 1.0)
-                b = min(max(b, 0.0), 1.0)
-                blobs.append({"world": world, "x": a, "y": b, "area": len(pts)})
-            now = time.time()
-            used = set()
-            new_tracks = []
-            emitted = []
-            for b in blobs:
-                best = None
-                bestd = 0.06
-                for tid, tr in TRACKS.items():
-                    if tid in used:
-                        continue
-                    dd = sum((tr["world"][k] - b["world"][k]) ** 2 for k in range(3)) ** 0.5
-                    if dd < bestd:
-                        bestd = dd
-                        best = tid
-                if best is None:
-                    tid = NEXT_ID[0]
-                    NEXT_ID[0] += 1
-                    tr = {"id": tid, "world": b["world"], "x": b["x"], "y": b["y"],
-                          "first": now, "last": now}
-                else:
-                    used.add(best)
-                    tr = TRACKS[best]
-                    tr["world"] = tuple((tr["world"][k] * 0.5 + b["world"][k] * 0.5) for k in range(3))
-                    tr["x"] = b["x"]
-                    tr["y"] = b["y"]
-                    tr["last"] = now
-                new_tracks.append(tr)
-            nxt = {}
-            for tr in new_tracks:
-                nxt[tr["id"]] = tr
-                if now - tr["first"] >= 0.04 and now - tr["last"] < 0.08:
-                    emitted.append(tr)
-            TRACKS.clear()
-            TRACKS.update(nxt)
-            if len(emitted) > 4:
-                emitted = sorted(emitted, key=lambda t: t["x"])[:4]
-            fingers = [{"id": t["id"], "x": t["x"], "y": t["y"], "down": True} for t in emitted]
-            prev_n = STATE.get("prev_n", 0)
-            if len(fingers) != prev_n:
-                STATE["prev_n"] = len(fingers)
-                if fingers:
-                    print("✓ 触摸检测：%d 个物体在检测区域 %s" % (
-                        len(fingers),
-                        " ".join("(%.2f,%.2f)" % (f["x"], f["y"]) for f in fingers)), flush=True)
-                else:
-                    print("✓ 检测区域已清空（抬起）", flush=True)
-            STATE["inj"].apply(fingers)
-        except Exception as exc:
-            print("detect err:", exc, flush=True)
 
 
 def make_viewer_handler(args):
