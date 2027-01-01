@@ -481,8 +481,9 @@ extension TouchEngine {
         } else {
             emit(fingers: [])
         }
+        let outX = aiSX, outY = aiSY, downNow = aiDown
         DispatchQueue.main.async {
-            self.debugInfo = String(format: "AI p=%.2f (%.2f, %.2f)%@", p, aiSX, aiSY, self.aiDown ? " 按下" : "")
+            self.debugInfo = String(format: "AI p=%.2f (%.2f, %.2f)%@", p, outX, outY, downNow ? " 按下" : "")
         }
     }
 }
