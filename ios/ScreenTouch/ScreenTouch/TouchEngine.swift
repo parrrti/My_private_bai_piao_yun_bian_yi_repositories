@@ -222,6 +222,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         if d.object(forKey: "screenW") != nil { screenW = d.integer(forKey: "screenW") }
         if d.object(forKey: "screenH") != nil { screenH = d.integer(forKey: "screenH") }
         if d.object(forKey: "frontZoneDepth") != nil { frontZoneDepth = Float(d.double(forKey: "frontZoneDepth")) }
+        if d.object(forKey: "aiEpochs") != nil, d.integer(forKey: "aiEpochs") >= 10 { aiEpochs = d.integer(forKey: "aiEpochs") }
         if !(frontZoneDepth >= 0.002 && frontZoneDepth <= 0.4) { frontZoneDepth = 0.02 }
         if screenW < 100 { screenW = 2880 }
         if screenH < 100 { screenH = 1800 }
@@ -233,6 +234,10 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         udp.onReceive = { [weak self] data in
             guard let self = self else { return }
             guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            if let cmd = obj["cmd"] as? String, cmd == "plane" || cmd == "aistart" || cmd == "sample" || cmd == "aitrain" || cmd == "aiinfer" {
+                DispatchQueue.main.async { self.handleAIMessage(obj) }
+                return
+            }
             if obj["cmd"] as? String == "screenpts",
                let arr = obj["pts"] as? [[Double]], arr.count == 4 {
                 DispatchQueue.global(qos: .userInitiated).async {

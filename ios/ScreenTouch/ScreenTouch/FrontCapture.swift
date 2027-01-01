@@ -104,6 +104,8 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
             frontIntrinsics.fy = fx * Float(startZoom)
         } catch {}
         frontRunning = true
+        aiInferOn = false
+        aiDown = false
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.capSession.startRunning()
         }
@@ -178,6 +180,24 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
             return
         }
         guard let depth = frontDepthMap else { return }
+        // AI 推理模式：本地模型判断是否点击和位置，直接发触摸帧给电脑
+        if aiReady && aiInferOn && aiPlane != nil {
+            processAIInference(depthMap: depth)
+            return
+        }
+        // 采集模式：自动收集无手指负样本
+        if aiCollecting && aiPlane != nil && now - aiLastNeg >= 0.4 {
+            aiLastNeg = now
+            let feat = aiExtractFeatures(depthMap: depth)
+            if feat[0] < 0.5 {
+                let posCount = aiXs.filter { ($0.first ?? 0) > 0.5 }.count
+                let negCount = aiXs.count - posCount
+                if negCount < posCount * 2 + 30 && aiXs.count < 400 {
+                    aiXs.append(feat)
+                    aiYs.append([0, 0.5, 0.5])
+                }
+            }
+        }
         // 持续给电脑发实时画面（约每 0.45 秒一帧）+ 降采样深度网格（约每 0.25 秒一帧）
         // 选屏幕、检测区域、触点计算全部在电脑端（Python 服务端）完成
         if now - lastPreviewSent >= 0.45 {

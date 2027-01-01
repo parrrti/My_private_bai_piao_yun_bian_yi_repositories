@@ -346,6 +346,15 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+                Section("AI 本地训练（前置）") {
+                    Stepper("训练轮数：\(engine.aiEpochs) 轮（越多越准也越慢）", value: $engine.aiEpochs, in: 50...3000, step: 50)
+                    Text(engine.aiStatus)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Text("训练在 iPhone 的 Metal GPU 上做，推理也在 iPhone 本地；电脑网页点「开始采集」后，把手指放到屏幕目标位置再按电脑空格确认，采集完点「训练」。先只做单指点击。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 Section("触摸") {
                     Stepper("最多同时 \(engine.maxFingers) 根手指", value: $engine.maxFingers, in: 1...10)
                     HStack {

@@ -479,7 +479,8 @@ DEPTH_CHUNKS = {}
 MIRROR = {"x": True}   # 前置画面整体水平镜像（点云几何和贴图一起镜像，坐标系统一用镜像后的）
 SCREEN = {"origin": None, "u": None, "v": None, "n": None, "uu": 1.0, "vv": 1.0,
           "camSide": 1.0, "zoom": 1.0, "selected": False}
-STATE = {"enter": 0.005, "zone": 0.02, "inj": None, "last_print": 0.0, "flipX": False, "flipY": True}
+STATE = {"enter": 0.005, "zone": 0.02, "inj": None, "last_print": 0.0, "flipX": False, "flipY": True, "remote": False}
+AI_STATUS = {"json": {}}
 TRACKS = {}
 NEXT_ID = [100]
 DENOISE = {"prev": None, "w": 0, "h": 0}
@@ -552,6 +553,9 @@ button:disabled{background:#555} input[type=range]{width:150px;vertical-align:mi
 <div class="row">起点 <input id="enter" type="range" min="0" max="50" step="1" value="5"><span id="enterv">5</span> mm
 厚度 <input id="zone" type="range" min="2" max="200" step="1" value="20"><span id="zonev">20</span> mm</div>
 <div class="row"><button id="reset">重选平面</button><button id="ok" disabled>确认屏幕（厚度=检测厚度）</button><button id="mirror">画面镜像：开</button></div>
+<div class="row">AI：<button id="aiStart">开始采集</button><button id="aiTrain">训练</button><button id="aiInfer" disabled>AI推理：关</button></div>
+<div class="row" id="aiHint">选好屏幕后点「开始采集」，按提示把手指放到屏幕目标位置再按空格确认</div>
+<div class="row" id="aiSt"></div>
 <div class="row" id="st">等手机发数据（前置模式）…</div>
 </div>
 <script>
@@ -822,6 +826,44 @@ document.getElementById('ok').onclick=()=>{if(!rect)return;
  document.getElementById('st').textContent='发送中…';
  fetch('/select',{method:'POST',body:JSON.stringify(body)}).then(r=>r.text().then(t=>({ok:r.ok,t:t}))).then(x=>{
   document.getElementById('st').textContent=x.ok?'✓ 已锁定屏幕：'+x.t:'✗ '+x.t;}).catch(e=>{document.getElementById('st').textContent='失败 '+e;});};
+
+// ===== AI 标定采集 / 训练 / 推理 =====
+const AI_TARGETS=[[1/6,1/6],[0.5,1/6],[5/6,1/6],[1/6,0.5],[0.5,0.5],[5/6,0.5],[1/6,5/6],[0.5,5/6],[5/6,5/6]];
+let aiActive=false, aiIdx=0, aiRep=0, aiInferOn=false;
+function aiPost(body){return fetch('/ai',{method:'POST',body:JSON.stringify(body)}).then(r=>r.text().then(t=>({ok:r.ok,t})));}
+function aiPrompt(){
+ if(!aiActive)return;
+ const t=AI_TARGETS[aiIdx];
+ document.getElementById('aiHint').textContent='AI采集：把手指放到屏幕目标 '+AI_TARGETS[aiIdx].length+' ('+(aiIdx+1)+'/9, 第'+(aiRep+1)+'/2次)，放好后按空格确认';
+}
+document.getElementById('aiStart').onclick=()=>{
+ aiPost({action:'start'}).then(x=>{
+  if(!x.ok){document.getElementById('aiHint').textContent='AI采集失败：'+x.t;return;}
+  aiActive=true;aiIdx=0;aiRep=0;aiPrompt();document.getElementById('aiInfer').disabled=true;
+ });
+};
+document.getElementById('aiTrain').onclick=()=>{
+ aiActive=false;
+ aiPost({action:'train'}).then(x=>{document.getElementById('aiHint').textContent=x.ok?'已开始训练（轮数按手机设置）…':('训练失败：'+x.t);});
+};
+document.getElementById('aiInfer').onclick=()=>{
+ aiPost({action:'infer',on:!aiInferOn}).then(x=>{if(x.ok){aiInferOn=!aiInferOn;
+  document.getElementById('aiInfer').textContent='AI推理：'+(aiInferOn?'开':'关');}});
+};
+addEventListener('keydown',e=>{
+ if(e.code==='Space'&&aiActive){e.preventDefault();
+  const t=AI_TARGETS[aiIdx];
+  aiPost({action:'sample',x:t[0],y:t[1]}).then(()=>{
+   aiRep++;if(aiRep>=2){aiRep=0;aiIdx++;}
+   if(aiIdx>=AI_TARGETS.length){aiActive=false;document.getElementById('aiHint').textContent='采集完成！点「训练」开始手机端 Metal 训练';}
+   else aiPrompt();
+  });
+ }
+});
+setInterval(()=>{fetch('/ai_status').then(r=>r.json()).then(d=>{
+ if(d&&d.msg){document.getElementById('aiSt').textContent=d.msg;
+  if(d.ready)document.getElementById('aiInfer').disabled=false;}
+}).catch(()=>{});},1000);
 </script></body></html>"""
 
 
@@ -1016,6 +1058,8 @@ def detect_loop():
     while True:
         time.sleep(1.0 / 60.0)
         try:
+            if STATE.get("remote"):
+                continue
             if not SCREEN["selected"] or DEPTH["arr"] is None or STATE["inj"] is None:
                 continue
             now = time.time()
@@ -1132,6 +1176,9 @@ def make_viewer_handler(args):
             self.wfile.write(body)
 
         def do_GET(self):
+            if self.path.startswith("/ai_status"):
+                self._send(200, "application/json", json.dumps(AI_STATUS.get("json", {})).encode())
+                return
             if self.path.startswith("/preview.jpg"):
                 with CLOUD_LOCK:
                     body = PREVIEW["jpeg"]
@@ -1146,6 +1193,33 @@ def make_viewer_handler(args):
                 self._send(404, "text/plain", b"not found")
 
         def do_POST(self):
+            if self.path.startswith("/ai"):
+                n = int(self.headers.get("Content-Length", "0"))
+                try:
+                    req = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+                    act = req.get("action", "")
+                    addr = PEER.get("addr")
+                    if addr is None:
+                        raise ValueError("手机还没连上")
+                    msg = {"t": int(time.time() * 1000), "cmd": ""}
+                    if act == "start":
+                        msg["cmd"] = "aistart"
+                    elif act == "sample":
+                        msg["cmd"] = "sample"
+                        msg["x"] = float(req.get("x", 0.5))
+                        msg["y"] = float(req.get("y", 0.5))
+                    elif act == "train":
+                        msg["cmd"] = "aitrain"
+                    elif act == "infer":
+                        msg["cmd"] = "aiinfer"
+                        msg["on"] = bool(req.get("on", True))
+                    else:
+                        raise ValueError("unknown action")
+                    UDP_SOCK["sock"].sendto(json.dumps(msg).encode(), addr)
+                    self._send(200, "text/plain", "ok")
+                except Exception as exc:
+                    self._send(400, "text/plain", str(exc).encode())
+                return
             if not self.path.startswith("/select"):
                 self._send(404, "text/plain", b"not found")
                 return
@@ -1175,7 +1249,14 @@ def make_viewer_handler(args):
                     STATE["zone"] = max(0.002, float(req.get("zone_mm", STATE["zone"]*1000)) / 1000.0)
                     print("✓ 电脑选屏：%.0f×%.0f cm，检测区域 %.0f~%.0f mm" % (
                         hw*200, hh*200, STATE["enter"]*1000, (STATE["enter"]+STATE["zone"])*1000), flush=True)
-                    self._send(200, "text/plain", "%.0f×%.0f cm 已锁定" % (hw*200, hh*200))
+                    udp_send_to_phone({
+                        "t": int(time.time() * 1000), "cmd": "plane",
+                        "o": list(tl), "u": list(planeU), "v": list(planeV), "n": list(planeN),
+                        "enter": STATE["enter"], "zone": STATE["zone"],
+                        "flipX": STATE["flipX"], "flipY": STATE["flipY"],
+                        "w": args.width, "h": args.height,
+                    })
+                    self._send(200, "text/plain", "%.0f×%.0f cm 已锁定，已同步给手机（可开始 AI 采集）" % (hw*200, hh*200))
                 elif "pixels" in req:
                     pts = req.get("pixels", [])
                     if len(pts) != 4:
@@ -1217,6 +1298,17 @@ def make_viewer_handler(args):
 
 PEER_SAVE = {}
 UDP_SOCK = {"sock": None}
+
+
+def udp_send_to_phone(obj):
+    addr = PEER.get("addr")
+    if addr is not None and UDP_SOCK.get("sock") is not None:
+        try:
+            UDP_SOCK["sock"].sendto(json.dumps(obj).encode(), addr)
+            return True
+        except Exception:
+            pass
+    return False
 
 
 def start_viewer(args):
@@ -1565,6 +1657,32 @@ def serve_loop(args, inj, sock):
                 print("bad packet:", exc, flush=True)
                 continue
             PEER["addr"] = addr
+            if msg.get("cmd") == "aistatus":
+                AI_STATUS["json"] = msg
+                st = msg.get("state", "")
+                if st:
+                    print("AI:", st, ("样本 %s" % msg.get("samples")) if "samples" in msg else "", flush=True)
+                try:
+                    sock.sendto(("{\"ack\":%s}" % msg.get("t", 0)).encode(), addr)
+                except Exception:
+                    pass
+                continue
+            if msg.get("cmd") == "model":
+                on = bool(msg.get("on", True))
+                STATE["remote"] = on
+                if on:
+                    TRACKS.clear()
+                    STATE["prev_n"] = 0
+                    try:
+                        inj.apply([])
+                    except Exception:
+                        pass
+                print("✓ 手机端 AI 推理模式:", "开（触控由手机模型发送）" if on else "关（恢复电脑端检测）", flush=True)
+                try:
+                    sock.sendto(("{\"ack\":%s}" % msg.get("t", 0)).encode(), addr)
+                except Exception:
+                    pass
+                continue
             if msg.get("cmd") == "depth":
                 handle_depth_chunk(msg)
                 try:
