@@ -531,45 +531,208 @@ def depth_sample(nx, ny):
     vals.sort()
     return vals[len(vals) // 2]
 PEER = {"addr": None}
-VIEWER_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><title>ScreenTouch 选屏幕四角</title>
-<style>body{margin:0;background:#111;color:#ddd;font:14px sans-serif;overflow:hidden}
-#wrap{position:relative;width:100vw;height:100vh;display:flex;align-items:center;justify-content:center}
-#img{max-width:100%;max-height:100%;display:block;background:#000}
-#ov{position:absolute;left:0;top:0;width:100vw;height:100vh;cursor:crosshair}
-#hud{position:fixed;left:12px;top:10px;background:#000a;padding:10px 14px;border-radius:8px;line-height:1.6;z-index:5}
-button{font-size:14px;padding:6px 14px;margin-right:8px;border-radius:6px;border:0;background:#2a7;color:#fff;cursor:pointer}
-button:disabled{background:#555} .corner{color:#ff0}</style></head><body>
-<div id="hud"><b>在画面里点屏幕四角</b><br>下面实时画面，依次点击电脑屏幕的：<span class="corner">1左上 → 2右上 → 3左下 → 4右下</span><br>
-已选 <span id="n">0</span>/4 <button id="undo">撤销</button><button id="ok" disabled>确认四角</button><br><span id="st">等手机前置画面…</span></div>
-<div id="wrap"><img id="img"><canvas id="ov"></canvas></div>
+VIEWER_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><title>ScreenTouch 点云选屏幕</title>
+<style>body{margin:0;background:#111;color:#ddd;font:13px sans-serif;overflow:hidden}
+#c{display:block;width:100vw;height:100vh;cursor:grab}
+#hud{position:fixed;left:10px;top:10px;background:#000b;padding:10px 14px;border-radius:8px;line-height:1.7;max-width:360px;z-index:5}
+#hud b{font-size:14px} button{font-size:13px;padding:6px 12px;margin:2px 4px 2px 0;border-radius:6px;border:0;background:#2a7;color:#fff;cursor:pointer}
+button:disabled{background:#555} input[type=range]{width:150px;vertical-align:middle}
+.row{margin-top:4px} #st{color:#ff0}</style></head><body>
+<canvas id="c"></canvas>
+<div id="hud">
+<b>点云 + 贴图选屏幕</b><br>
+1. 拖动旋转 · 滚轮缩放<br>
+2. 依次点屏幕点云上的 <span style="color:#ff0">3 个点</span> 确定屏幕平面<br>
+3. 出现长方形后：拖内部移动，拖黄色角缩放（比例锁定电脑屏幕）<br>
+<div class="row">起点 <input id="enter" type="range" min="0" max="50" step="1" value="5"><span id="enterv">5</span> mm
+厚度 <input id="zone" type="range" min="2" max="200" step="1" value="20"><span id="zonev">20</span> mm</div>
+<div class="row"><button id="reset">重选平面</button><button id="ok" disabled>确认屏幕（厚度=检测厚度）</button></div>
+<div class="row" id="st">等手机发数据（前置模式）…</div>
+</div>
 <script>
-let sel=[],iw=240,ih=320;
-const img=document.getElementById('img'),ov=document.getElementById('ov'),ctx=ov.getContext('2d');
-function layout(){ov.width=innerWidth*devicePixelRatio;ov.height=innerHeight*devicePixelRatio;ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);draw();}
-addEventListener('resize',layout);layout();
-function imgRect(){const r=img.getBoundingClientRect();return r;}
-function draw(){ctx.clearRect(0,0,innerWidth,innerHeight);const r=imgRect();
- for(let i=0;i<sel.length;i++){const x=r.left+sel[i][0]*r.width,y=r.top+sel[i][1]*r.height;
-  ctx.beginPath();ctx.arc(x,y,12,0,7);ctx.fillStyle='#ff0';ctx.fill();ctx.strokeStyle='#000';ctx.lineWidth=2;ctx.stroke();
-  ctx.fillStyle='#000';ctx.font='bold 14px sans-serif';ctx.fillText(String(i+1),x-4,y+5);}}
-ov.onclick=e=>{if(sel.length>=4)return;const r=imgRect();
- const nx=(e.clientX-r.left)/r.width, ny=(e.clientY-r.top)/r.height;
- if(nx<0||nx>1||ny<0||ny>1)return;
- sel.push([+nx.toFixed(4),+ny.toFixed(4)]);update();draw();};
-document.getElementById('undo').onclick=()=>{sel.pop();update();draw();};
-function update(){document.getElementById('n').textContent=sel.length;document.getElementById('ok').disabled=sel.length!==4;}
-document.getElementById('ok').onclick=()=>{if(sel.length!==4)return;document.getElementById('st').textContent='发送中…';
- fetch('/select',{method:'POST',body:JSON.stringify({pixels:sel})}).then(r=>r.text()).then(t=>{document.getElementById('st').textContent='已发给手机：'+t;}).catch(e=>{document.getElementById('st').textContent='失败 '+e;});};
-function refresh(){const im=new Image();im.onload=()=>{img.src=im.src;document.getElementById('st').textContent='实时画面 '+new Date().toLocaleTimeString();};im.onerror=()=>{};im.src='/preview.jpg?t='+Date.now();}
-setInterval(refresh,800);refresh();
-setInterval(draw,500);
+let pts=[],texCanvas=null,texReady=false;
+let yaw=0.5,pitch=-0.35,dist=1.0,center=[0,0,0],fitted=false;
+let planePts=[];        // 3 clicked points
+let rect=null;          // {C:[x,y,z], U:[..], V:[..], N:[..], hw:0.3, hh:0.3, ratio:1.6}
+let drag=null;
+let cloudTs=0;
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+const imgEl=new Image();
+const texCv=document.createElement('canvas'),texCtx=texCv.getContext('2d',{willReadFrequently:true});
+let texW=0,texH=0;
+function resize(){cv.width=innerWidth*devicePixelRatio;cv.height=innerHeight*devicePixelRatio;ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);}
+addEventListener('resize',resize);resize();
+const V={
+ add:(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]], sub:(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]],
+ mul:(a,s)=>[a[0]*s,a[1]*s,a[2]*s], dot:(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2],
+ cross:(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],
+ len:a=>Math.hypot(a[0],a[1],a[2]), norm:a=>{const l=V.len(a);return l>1e-9?[a[0]/l,a[1]/l,a[2]/l]:[0,0,0];}
+};
+function rot(p){const x=p[0]-center[0],y=p[1]-center[1],z=p[2]-center[2];
+ const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
+ const x1=cy*x+sy*z, z1=-sy*x+cy*z; const y1=cp*y-sp*z1, z2=sp*y+cp*z1;
+ return [x1,y1,z2];}
+function project(p){const r=rot(p);const d=dist+r[2]; // 相机在 (0,0,-dist) 朝 +z
+ if(d<=0.03)return null; const f=Math.min(innerWidth,innerHeight)*0.85;
+ return [innerWidth/2+f*r[0]/d, innerHeight/2-f*r[1]/d, d];}
+function fitCloud(){if(!pts.length)return;let cx=0,cy=0,cz=0;for(const p of pts){cx+=p[0];cy+=p[1];cz+=p[2];}
+ cx/=pts.length;cy/=pts.length;cz/=pts.length;center=[cx,cy,cz];let m=0;for(const p of pts){const d=Math.hypot(p[0]-cx,p[1]-cy,p[2]-cz);if(d>m)m=d;}
+ dist=m*1.8+0.15;fitted=true;}
+function fitTexture(){if(!imgEl.complete||!imgEl.naturalWidth)return;texW=imgEl.naturalWidth;texH=imgEl.naturalHeight;
+ texCv.width=texW;texCv.height=texH;texCtx.drawImage(imgEl,0,0);texReady=true;}
+function textureColor(u,v){if(!texReady)return null;const x=Math.max(0,Math.min(texW-1,Math.floor(u*texW)));
+ const y=Math.max(0,Math.min(texH-1,Math.floor(v*texH)));const d=texCtx.getImageData(x,y,1,1).data;return [d[0],d[1],d[2]];}
+function refreshImg(){const im=new Image();im.onload=()=>{imgEl.src=im.src;};im.src='/preview.jpg?t='+Date.now();}
+function loadCloud(){fetch('/cloud').then(r=>r.json()).then(d=>{
+ if(d.pts&&d.pts.length){pts=d.pts;cloudTs=Date.now();if(!fitted)fitCloud();if(d.ratio&&rect===null&&!rect)window.screenRatio=d.ratio;window.screenRatio=d.ratio||window.screenRatio||1.6;}
+}).catch(()=>{});
+ document.getElementById('st').textContent=pts.length?('点云 '+pts.length+' 点 · 贴图'+(texReady?'已加载':'加载中')):'等手机发数据（前置模式）…';}
+setInterval(loadCloud,1000);setInterval(refreshImg,900);setInterval(fitTexture,600);refreshImg();loadCloud();
+
+function draw(){
+ const W=innerWidth,H=innerHeight;ctx.fillStyle='#111';ctx.fillRect(0,0,W,H);
+ const f=Math.min(W,H)*0.85;
+ // 点云（按贴图/深度着色）
+ if(pts.length){
+  const buf=[];for(const p of pts){const r=rot(p);const d=dist+r[2];if(d<=0.03)continue;
+   const sx=W/2+f*r[0]/d, sy=H/2-f*r[1]/d;
+   let col=textureColor(p[3],p[4]);if(!col)col=[120,180,220];
+   buf.push([sx,sy,d,col]);}
+  buf.sort((a,b)=>b[2]-a[2]);
+  for(const q of buf){ctx.fillStyle='rgb('+q[3][0]+','+q[3][1]+','+q[3][2]+')';const s=Math.max(1.6,Math.min(4,3.2*0.5/q[2]));ctx.fillRect(q[0]-s/2,q[1]-s/2,s,s);}
+ }
+ // 已点的平面点
+ for(const p of planePts){const q=project(p);if(!q)continue;ctx.beginPath();ctx.arc(q[0],q[1],6,0,7);ctx.fillStyle='#0f0';ctx.fill();}
+ // 长方形 + 厚度
+ if(rect){
+  const C=rect.C,U=rect.U,Vv=rect.V,hw=rect.hw,hh=rect.hh;
+  const c=[V.add(C,V.add(V.mul(U,-hw),V.mul(Vv,-hh))),V.add(C,V.add(V.mul(U,hw),V.mul(Vv,-hh))),
+           V.add(C,V.add(V.mul(U,hw),V.mul(Vv,hh))),V.add(C,V.add(V.mul(U,-hw),V.mul(Vv,hh)))];
+  const pr=c.map(project);
+  // 厚度方向：朝向相机的法线
+  let N=rect.N;if(V.dot(N,V.mul(C,-1))<0)N=V.mul(N,-1);
+  const zmm=parseFloat(document.getElementById('zone').value)/1000;
+  const c2=c.map(p=>V.add(p,V.mul(N,zmm)));
+  const pr2=c2.map(project);
+  if(pr2.every(Boolean)){ctx.strokeStyle='rgba(0,220,255,.5)';ctx.lineWidth=1;
+   for(let i=0;i<4;i++){ctx.beginPath();ctx.moveTo(pr[i][0],pr[i][1]);ctx.lineTo(pr2[i][0],pr2[i][1]);ctx.stroke();}
+   ctx.beginPath();for(let i=0;i<4;i++){const q=pr2[i];i?ctx.lineTo(q[0],q[1]):ctx.moveTo(q[0],q[1]);}ctx.closePath();ctx.stroke();}
+  if(pr.every(Boolean)){ctx.strokeStyle='#0ff';ctx.lineWidth=2;
+   ctx.beginPath();for(let i=0;i<4;i++){const q=pr[i];i?ctx.lineTo(q[0],q[1]):ctx.moveTo(q[0],q[1]);}ctx.closePath();ctx.stroke();
+   for(let i=0;i<4;i++){ctx.beginPath();ctx.arc(pr[i][0],pr[i][1],7,0,7);ctx.fillStyle='#ff0';ctx.fill();}}
+ }
+ requestAnimationFrame(draw);}
+requestAnimationFrame(draw);
+
+function clickHit(e){
+ // 返回最近的点云点（屏幕空间 18px 内）
+ let best=null,bd=18;
+ for(const p of pts){const q=project(p);if(!q)continue;const d=Math.hypot(q[0]-e.clientX,q[1]-e.clientY);if(d<bd){bd=d;best=p;}}
+ return best?[best[0],best[1],best[2]]:null;
+}
+function nearCorner(e){if(!rect)return -1;const C=rect.C,U=rect.U,Vv=rect.V,hw=rect.hw,hh=rect.hh;
+ for(let i=0;i<4;i++){const sx=(i==0||i==3)?-1:1, sy=(i<2)?-1:1;
+  const p=V.add(C,V.add(V.mul(U,sx*hw),V.mul(Vv,sy*hh)));const q=project(p);if(q&&Math.hypot(q[0]-e.clientX,q[1]-e.clientY)<20)return i;}
+ return -1;}
+function inRect(e){const pr=rectCorners();if(!pr.every(Boolean))return false;
+ let inside=false;for(let i=0,j=3;i<4;j=i++){const xi=pr[i][0],yi=pr[i][1],xj=pr[j][0],yj=pr[j][1];
+  if(((yi>e.clientY)!=(yj>e.clientY))&&(e.clientX<(xj-xi)*(e.clientY-yi)/(yj-yi)+xi))inside=!inside;}return inside;}
+function rectCorners(){const C=rect.C,U=rect.U,Vv=rect.V,hw=rect.hw,hh=rect.hh;
+ return [V.add(C,V.add(V.mul(U,-hw),V.mul(Vv,-hh))),V.add(C,V.add(V.mul(U,hw),V.mul(Vv,-hh))),
+         V.add(C,V.add(V.mul(U,hw),V.mul(Vv,hh))),V.add(C,V.add(V.mul(U,-hw),V.mul(Vv,hh)))].map(project);}
+let lastX=0,lastY=0,downMoved=0;
+cv.onmousedown=e=>{lastX=e.clientX;lastY=e.clientY;downMoved=0;drag=null;
+ if(rect){const ci=nearCorner(e);if(ci>=0){drag={mode:'size',d0:Math.hypot(e.clientX-project(rect.C)[0],e.clientY-project(rect.C)[1]),hw:rect.hw};return;}
+  if(inRect(e)){drag={mode:'move'};return;}}
+ drag={mode:'orbit'};};
+addEventListener('mouseup',()=>{drag=null;});
+cv.onmousemove=e=>{if(!drag)return;const dx=e.clientX-lastX,dy=e.clientY-lastY;lastX=e.clientX;lastY=e.clientY;downMoved+=Math.abs(dx)+Math.abs(dy);
+ if(drag.mode==='orbit'){yaw+=dx*0.008;pitch=Math.max(-1.5,Math.min(1.5,pitch+dy*0.008));}
+ else if(drag.mode==='move'&&rect){
+  // 屏幕像素位移映射到屏幕平面 U/V 方向
+  const C=rect.C,step=Math.max(0.02,rect.hw*0.2);
+  const q0=project(C),qu=project(V.add(C,V.mul(rect.U,step))),qv=project(V.add(C,V.mul(rect.V,step)));
+  if(q0&&qu&&qv){const a=[qu[0]-q0[0],qu[1]-q0[1]],b=[qv[0]-q0[0],qv[1]-q0[1]];
+   const det=a[0]*b[1]-a[1]*b[0];if(Math.abs(det)>1e-6){
+    const du=(dx*b[1]-dy*b[0])/det*step, dv=(a[0]*dy-a[1]*dx)/det*step;
+    rect.C=V.add(C,V.add(V.mul(rect.U,du),V.mul(rect.V,dv)));}}
+ } else if(drag.mode==='size'&&rect){
+  const qc=project(rect.C);if(qc){const dnow=Math.hypot(e.clientX-qc[0],e.clientY-qc[1]);
+   let nhw=rect.hw*(dnow/Math.max(5,drag.d0));nhw=Math.max(0.02,Math.min(3,nhw));rect.hw=nhw;rect.hh=nhw/rect.ratio;}}
+};
+cv.onwheel=e=>{e.preventDefault();if(rect&&(e.ctrlKey||e.shiftKey)){let nhw=rect.hw*(e.deltaY>0?1.06:0.94);rect.hw=Math.max(0.02,Math.min(3,nhw));rect.hh=rect.hw/rect.ratio;return;}
+ dist*=e.deltaY>0?1.12:0.89;if(dist<0.08)dist=0.08;if(dist>20)dist=20;};
+cv.onclick=e=>{if(downMoved>6)return;
+ if(rect)return;
+ const p=clickHit(e);if(!p)return;
+ planePts.push(p);
+ if(planePts.length===3)buildRect();
+};
+function buildRect(){
+ const A=planePts[0],B=planePts[1],C=planePts[2];
+ let N=V.norm(V.cross(V.sub(B,A),V.sub(C,A)));
+ if(V.len(N)<0.1){planePts=[];return;}
+ // 初始 U 取相机 x 在平面上的投影
+ let U=V.sub([1,0,0],V.mul(N,V.dot(N,[1,0,0])));
+ if(V.len(U)<0.15)U=V.sub([0,1,0],V.mul(N,V.dot(N,[0,1,0])));
+ U=V.norm(U);let Vv=V.norm(V.cross(N,U));
+ if(Vv[1]<0)Vv=V.mul(Vv,-1);
+ // 找平面附近点云范围
+ let minU=1e9,maxU=-1e9,minV=1e9,maxV=-1e9,cnt=0;
+ const base=A;
+ for(const p of pts){const rel=V.sub(p,base);if(Math.abs(V.dot(rel,N))<0.02){const u=V.dot(rel,U),v=V.dot(rel,Vv);
+  if(u<minU)minU=u;if(u>maxU)maxU=u;if(v<minV)minV=v;if(v>maxV)maxV=v;cnt++;}}
+ let cu=0,cv=0,hw=0.25;
+ if(cnt>8&&(maxU-minU)>0.08&&(maxV-minV)>0.05){cu=(minU+maxU)/2;cv=(minV+maxV)/2;
+  hw=Math.max((maxU-minU)/2,(maxV-minV)/2*window.screenRatio);hw=Math.min(Math.max(hw,0.05),2.5);}
+ else {cu=V.dot(V.sub(B,base),U)/2;cv=0;}
+ const Cc=V.add(base,V.add(V.mul(U,cu),V.mul(Vv,cv)));
+ rect={C:Cc,U:U,V:Vv,N:N,hw:hw,hh:hw/window.screenRatio,ratio:window.screenRatio||1.6};
+ document.getElementById('ok').disabled=false;
+ document.getElementById('st').textContent='长方形已生成：拖内部移动 / 拖黄角缩放 / 调厚度后确认';
+}
+document.getElementById('reset').onclick=()=>{rect=null;planePts=[];document.getElementById('ok').disabled=true;document.getElementById('st').textContent='重新点 3 个点确定屏幕平面';};
+document.getElementById('enter').oninput=e=>document.getElementById('enterv').textContent=e.target.value;
+document.getElementById('zone').oninput=e=>document.getElementById('zonev').textContent=e.target.value;
+document.getElementById('ok').onclick=()=>{if(!rect)return;
+ const body={center:rect.C,u:rect.U,v:rect.V,hw:rect.hw,hh:rect.hh,
+  enter_mm:parseFloat(document.getElementById('enter').value),zone_mm:parseFloat(document.getElementById('zone').value)};
+ document.getElementById('st').textContent='发送中…';
+ fetch('/select',{method:'POST',body:JSON.stringify(body)}).then(r=>r.text().then(t=>({ok:r.ok,t:t}))).then(x=>{
+  document.getElementById('st').textContent=x.ok?'✓ 已锁定屏幕：'+x.t:'✗ '+x.t;}).catch(e=>{document.getElementById('st').textContent='失败 '+e;});};
 </script></body></html>"""
 
 
+def build_textured_cloud():
+    """深度网格反投影成点云，附带贴图 uv（指向 /preview.jpg 的旋转后画面）。"""
+    arr = DEPTH["arr"]
+    if arr is None:
+        return {"pts": [], "ratio": float(UDP_SOCK.get("w", 16)) / max(1.0, float(UDP_SOCK.get("h", 10)))}
+    gw, gh = DEPTH["gw"], DEPTH["gh"]
+    out = []
+    for gy in range(gh):
+        ny = (gy + 0.5) / gh
+        base = gy * gw
+        for gx in range(gw):
+            d = arr[base + gx]
+            if d <= 0.05:
+                continue
+            nx = (gx + 0.5) / gw
+            w = depth_unproject(d, nx, ny)
+            if w is None:
+                continue
+            # 原始横向归一化 (nx,ny) → 顺时针转 90° 后的预览图 uv
+            u = 1.0 - ny
+            v = nx
+            out.append([round(w[0], 4), round(w[1], 4), round(w[2], 4), round(u, 4), round(v, 4)])
+    return {"pts": out,
+            "ratio": float(UDP_SOCK.get("w", 1920)) / max(1.0, float(UDP_SOCK.get("h", 1080))),
+            "w": UDP_SOCK.get("w", 1920), "h": UDP_SOCK.get("h", 1080)}
+
+
 def set_screen_from_corners(corners):
-    """用选定的四角（TL,TR,BL,BR 的相机空间 3D 点）建立屏幕平面，并按电脑屏幕比例矫正。"""
+    """用四角 3D 点建立屏幕平面（按电脑屏幕比例矫正）。"""
     p0, p1, p2, p3 = corners
-    # 强制长宽比 = 屏幕比例：保留中心与朝向，宽取两边平均并等比例缩放
     ratio = max(0.1, float(UDP_SOCK.get("w", 1920)) / max(1.0, float(UDP_SOCK.get("h", 1080))))
     u = _sub(p1, p0)
     v = _sub(p2, p0)
@@ -577,33 +740,26 @@ def set_screen_from_corners(corners):
     h = (sum(x*x for x in v) ** 0.5 + sum(x*x for x in _sub(p3, p1)) ** 0.5) / 2
     if w < 0.02 or h < 0.02:
         raise ValueError("四角太近，重新选")
-    # 中心
     c = ((p0[0]+p1[0]+p2[0]+p3[0]) / 4, (p0[1]+p1[1]+p2[1]+p3[1]) / 4, (p0[2]+p1[2]+p2[2]+p3[2]) / 4)
     eu = _norm(_sub(p1, p0))
     n = _norm(_cross(_sub(p1, p0), _sub(p2, p0)))
     ev = _norm(_cross(n, eu))
     if _dot(ev, _sub(p2, p0)) < 0:
         ev = (-ev[0], -ev[1], -ev[2])
-    # 取平均尺寸并适配比例
-    ww = w
-    hh = ww / ratio
-    half_u = ww / 2
-    half_v = hh / 2
-    tl = (c[0] - eu[0]*half_u - ev[0]*half_v, c[1] - eu[1]*half_u - ev[1]*half_v, c[2] - eu[2]*half_u - ev[2]*half_v)
-    tr = (c[0] + eu[0]*half_u - ev[0]*half_v, c[1] + eu[1]*half_u - ev[1]*half_v, c[2] + eu[2]*half_u - ev[2]*half_v)
-    bl = (c[0] - eu[0]*half_u + ev[0]*half_v, c[1] - eu[1]*half_u + ev[1]*half_v, c[2] - eu[2]*half_u + ev[2]*half_v)
-    br = (c[0] + eu[0]*half_u + ev[0]*half_v, c[1] + eu[1]*half_u + ev[1]*half_v, c[2] + eu[2]*half_u + ev[2]*half_v)
+    hw = w / 2
+    hh = (w / ratio) / 2
+    tl = (c[0] - eu[0]*hw - ev[0]*hh, c[1] - eu[1]*hw - ev[1]*hh, c[2] - eu[2]*hw - ev[2]*hh)
+    tr = (c[0] + eu[0]*hw - ev[0]*hh, c[1] + eu[1]*hw - ev[1]*hh, c[2] + eu[2]*hw - ev[2]*hh)
+    bl = (c[0] - eu[0]*hw + ev[0]*hh, c[1] - eu[1]*hw + ev[1]*hh, c[2] - eu[2]*hw + ev[2]*hh)
     planeU = _sub(tr, tl)
     planeV = _sub(bl, tl)
     planeN = _norm(_cross(planeU, planeV))
-    # 相机在平面哪一侧
     camSide = 1.0 if _dot((-tl[0], -tl[1], -tl[2]), planeN) >= 0 else -1.0
     SCREEN.update({"origin": tl, "u": planeU, "v": planeV, "n": planeN,
                    "uu": _dot(planeU, planeU), "vv": _dot(planeV, planeV),
                    "camSide": camSide, "selected": True})
     TRACKS.clear()
-    print("✓ 屏幕已锁定：平面法线 %.2f,%.2f,%.2f，屏幕 %.0f×%.0f cm" % (
-        planeN[0], planeN[1], planeN[2],
+    print("✓ 屏幕已锁定：屏幕 %.0f×%.0f cm" % (
         (sum(x*x for x in planeU) ** 0.5)*100, (sum(x*x for x in planeV) ** 0.5)*100), flush=True)
 
 
@@ -645,7 +801,6 @@ def detect_loop():
                     b = _dot(rel, V) / vv
                     if -0.02 <= a <= 1.02 and -0.02 <= b <= 1.02:
                         mask[base + gx] = True
-            # 连通域
             seen = bytearray(gw * gh)
             blobs = []
             for idx in range(gw * gh):
@@ -695,7 +850,6 @@ def detect_loop():
                 a = min(max(a, 0.0), 1.0)
                 b = min(max(b, 0.0), 1.0)
                 blobs.append({"world": world, "x": a, "y": b, "area": len(pts)})
-            # 跟踪/去抖
             now = time.time()
             used = set()
             new_tracks = []
@@ -728,9 +882,6 @@ def detect_loop():
                 nxt[tr["id"]] = tr
                 if now - tr["first"] >= 0.04 and now - tr["last"] < 0.08:
                     emitted.append(tr)
-            for tid in list(TRACKS.keys()):
-                if tid not in nxt:
-                    pass
             TRACKS.clear()
             TRACKS.update(nxt)
             if len(emitted) > 4:
@@ -770,7 +921,7 @@ def make_viewer_handler(args):
                 self._send(200, "image/jpeg", body)
             elif self.path.startswith("/cloud"):
                 with CLOUD_LOCK:
-                    body = json.dumps({"pts": CLOUD["pts"]}, separators=(",", ":")).encode()
+                    body = json.dumps(build_textured_cloud(), separators=(",", ":")).encode()
                 self._send(200, "application/json", body)
             elif self.path.startswith("/"):
                 self._send(200, "text/html; charset=utf-8", VIEWER_HTML.encode("utf-8"))
@@ -785,7 +936,30 @@ def make_viewer_handler(args):
             try:
                 req = json.loads(self.rfile.read(n).decode("utf-8"))
                 addr = PEER.get("addr")
-                if "pixels" in req:
+                if "center" in req and "hw" in req:
+                    C = [float(x) for x in req["center"]]
+                    U = _norm([float(x) for x in req["u"]])
+                    Vv = [float(x) for x in req["v"]]
+                    N = _norm(_cross(U, Vv))
+                    Vv = _norm(_cross(N, U))
+                    hw = float(req["hw"]); hh = float(req["hh"])
+                    if hw < 0.01 or hh < 0.01:
+                        raise ValueError("长方形太小")
+                    tl = tuple(C[i] - U[i]*hw - Vv[i]*hh for i in range(3))
+                    planeU = tuple(U[i]*2*hw for i in range(3))
+                    planeV = tuple(Vv[i]*2*hh for i in range(3))
+                    planeN = _norm(_cross(planeU, planeV))
+                    camSide = 1.0 if _dot((-tl[0], -tl[1], -tl[2]), planeN) >= 0 else -1.0
+                    SCREEN.update({"origin": tl, "u": planeU, "v": planeV, "n": planeN,
+                                   "uu": _dot(planeU, planeU), "vv": _dot(planeV, planeV),
+                                   "camSide": camSide, "selected": True})
+                    TRACKS.clear()
+                    STATE["enter"] = max(0.0005, float(req.get("enter_mm", STATE["enter"]*1000)) / 1000.0)
+                    STATE["zone"] = max(0.002, float(req.get("zone_mm", STATE["zone"]*1000)) / 1000.0)
+                    print("✓ 电脑选屏：%.0f×%.0f cm，检测区域 %.0f~%.0f mm" % (
+                        hw*200, hh*200, STATE["enter"]*1000, (STATE["enter"]+STATE["zone"])*1000), flush=True)
+                    self._send(200, "text/plain", "%.0f×%.0f cm 已锁定" % (hw*200, hh*200))
+                elif "pixels" in req:
                     pts = req.get("pixels", [])
                     if len(pts) != 4:
                         raise ValueError("need 4 points")
@@ -837,7 +1011,7 @@ def start_viewer(args):
         return
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     ips = local_ips() or ["127.0.0.1"]
-    print(f"✓ 电脑端选屏幕网页: http://{ips[0]}:{port}/ （浏览器打开，在点云上点四角后确认）", flush=True)
+    print(f"✓ 电脑端选屏幕网页: http://{ips[0]}:{port}/ （浏览器打开，点云上点3个点定平面，拖长方形调好厚度后确认）", flush=True)
     print(f"  本机也可用: http://127.0.0.1:{port}/", flush=True)
 
 
@@ -1311,7 +1485,6 @@ def main():
     print(f"listening on udp://{args.host}:{args.port} -> {args.width}x{args.height}", flush=True)
 
     if args.pattern:
-        import threading
         t = threading.Thread(target=serve_loop, args=(args, inj, sock), daemon=True)
         t.start()
         print("模式: --pattern 启动即显示全屏纯白标定画面（手机联定后自动关闭，Esc 也可关）", flush=True)
