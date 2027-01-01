@@ -596,6 +596,7 @@ function moveCamera(){
   if(keys['q']||keys['e']){
    const dir=(keys['q']?1:-1)*nstep;
    rect.C=V.add(rect.C,V.mul(N,dir));
+   center=[rect.C[0],rect.C[1],rect.C[2]];
   }
   if(keys['z']||keys['x']){
    const a=(keys['z']?1:-1)*0.02;
@@ -616,7 +617,8 @@ function fitTexture(){if(!imgEl.complete||!imgEl.naturalWidth)return;texW=imgEl.
  texCv.width=texW;texCv.height=texH;texCtx.drawImage(imgEl,0,0);texReady=true;}
 let mirrorTex=true;
 function textureColor(u,v){if(mirrorTex)u=1-u;if(!texReady)return null;const x=Math.max(0,Math.min(texW-1,Math.floor(u*texW)));
- const y=Math.max(0,Math.min(texH-1,Math.floor(v*texH)));const d=texCtx.getImageData(x,y,1,1).data;return [d[0],d[1],d[2]];}
+ const y=Math.max(0,Math.min(texH-1,Math.floor(v*texH)));const d=texCtx.getImageData(x,y,1,1).data;
+ return [Math.min(255,d[0]*1.35+25),Math.min(255,d[1]*1.35+25),Math.min(255,d[2]*1.35+25)];}
 function refreshImg(){const im=new Image();im.onload=()=>{imgEl.src=im.src;};im.src='/preview.jpg?t='+Date.now();}
 let grid=null, gw=0, gh=0;
 function rebuildPts(){pts=[];if(!grid)return;for(const c of grid){if(c)pts.push(c);}}
@@ -692,6 +694,7 @@ cv.onmousemove=e=>{if(!drag)return;const dx=e.clientX-lastX,dy=e.clientY-lastY;l
   const C=rect.C;
   let N=rect.N; if(V.dot(N,V.mul(C,-1))<0)N=V.mul(N,-1);
   rect.C=V.add(C,V.mul(N,-dy*Math.max(0.0008,rect.hw*0.004)));
+  center=[rect.C[0],rect.C[1],rect.C[2]];
  } else if(drag.mode==='move'&&rect){
   // 屏幕像素位移映射到屏幕平面 U/V 方向
   const C=rect.C,step=Math.max(0.02,rect.hw*0.2);
@@ -699,7 +702,8 @@ cv.onmousemove=e=>{if(!drag)return;const dx=e.clientX-lastX,dy=e.clientY-lastY;l
   if(q0&&qu&&qv){const a=[qu[0]-q0[0],qu[1]-q0[1]],b=[qv[0]-q0[0],qv[1]-q0[1]];
    const det=a[0]*b[1]-a[1]*b[0];if(Math.abs(det)>1e-6){
     const du=(dx*b[1]-dy*b[0])/det*step, dv=(a[0]*dy-a[1]*dx)/det*step;
-    rect.C=V.add(C,V.add(V.mul(rect.U,du),V.mul(rect.V,dv)));}}
+    rect.C=V.add(C,V.add(V.mul(rect.U,du),V.mul(rect.V,dv)));
+    center=[rect.C[0],rect.C[1],rect.C[2]];}}
  } else if(drag.mode==='size'&&rect){
   // 拖动的那个角直接跟鼠标：在屏幕空间对 hw 做牛顿迭代，让角点投影贴住鼠标
   const ci=drag.ci, sx=(ci===0||ci===3)?-1:1, sy=(ci<2)?-1:1;
@@ -731,6 +735,9 @@ cv.onclick=e=>{if(downMoved>6)return;
  if(planePts.length===3)buildRect();
 };
 function buildRect(){
+ // 旋转中心优化：先把视角中心移到所点平面点附近
+ const g0=planePts[0];
+ center=[(planePts[0][0]+planePts[1][0]+planePts[2][0])/3,(planePts[0][1]+planePts[1][1]+planePts[2][1])/3,(planePts[0][2]+planePts[1][2]+planePts[2][2])/3];
  const A=planePts[0],B=planePts[1],C=planePts[2];
  let N=V.norm(V.cross(V.sub(B,A),V.sub(C,A)));
  if(V.len(N)<0.1){planePts=[];return;}
@@ -768,6 +775,8 @@ function buildRect(){
  } else { cu=V.dot(V.sub(B,A),U)/2; }
  const Cc=V.add(A,V.add(V.mul(U,cu),V.mul(Vv,cv)));
  rect={C:Cc,U:U,V:Vv,N:N,hw:hw,hh:hw/ratio,ratio:ratio};
+ center=[Cc[0],Cc[1],Cc[2]];   // 之后旋转以选区中心为轴
+ if(dist<rect.hw*2.5)dist=rect.hw*2.5;
  document.getElementById('ok').disabled=false;
  document.getElementById('st').textContent='长方形已生成：拖内部移动 / 拖黄角缩放 / 调厚度后确认';
 }
@@ -785,23 +794,51 @@ document.getElementById('ok').onclick=()=>{if(!rect)return;
 
 
 def build_textured_cloud():
-    """深度网格反投影成面建模网格（每格 3D 点 + 贴图 uv，无效为 None）。"""
+    """深度网格反投影成点云（2x 双线性加密 + 贴图 uv，无效为 None）。"""
     ratio = float(UDP_SOCK.get("w", 1920)) / max(1.0, float(UDP_SOCK.get("h", 1080)))
     arr = DEPTH["arr"]
     if arr is None:
         return {"gw": 0, "gh": 0, "cells": [], "ratio": ratio,
                 "w": UDP_SOCK.get("w", 1920), "h": UDP_SOCK.get("h", 1080)}
     gw, gh = DEPTH["gw"], DEPTH["gh"]
+    scale = 2
+    ow, oh = gw * scale, gh * scale
     cells = []
-    for gy in range(gh):
-        ny = (gy + 0.5) / gh
-        base = gy * gw
-        for gx in range(gw):
-            d = arr[base + gx]
-            if d <= 0.05:
+
+    def sample_grid(fx, fy):
+        # fx, fy in source grid coordinates (cell centers at +0.5)
+        x0 = int(fx); y0 = int(fy)
+        tx = fx - x0; ty = fy - y0
+        acc = 0.0; wsum = 0.0; vals = []
+        for dy, wx in ((0, 1 - ty), (1, ty)):
+            for dx, wy in ((0, 1 - tx), (1, tx)):
+                xx, yy = x0 + dx, y0 + dy
+                if 0 <= xx < gw and 0 <= yy < gh:
+                    v = arr[yy * gw + xx]
+                    if v > 0.05:
+                        w = (1 - tx if dx == 0 else tx) * (1 - ty if dy == 0 else ty)
+                        acc += v * w
+                        wsum += w
+                        vals.append(v)
+        if not vals:
+            return None
+        if max(vals) - min(vals) > 0.06:
+            return None
+        d = vals[0] if wsum <= 1e-6 else acc / wsum
+        if not (d > 0.05 and max(vals) - min(vals) <= 0.06):
+            return None
+        return d
+
+    for yog in range(oh):
+        ny = (yog + 0.5) / oh
+        fy = ny * gh - 0.5
+        for xog in range(ow):
+            nx = (xog + 0.5) / ow
+            fx = nx * gw - 0.5
+            d = sample_grid(fx, fy)
+            if d is None:
                 cells.append(None)
                 continue
-            nx = (gx + 0.5) / gw
             w = depth_unproject(d, nx, ny)
             if w is None:
                 cells.append(None)
@@ -809,7 +846,7 @@ def build_textured_cloud():
             u = 1.0 - ny
             v = nx
             cells.append([round(w[0], 4), round(w[1], 4), round(w[2], 4), round(u, 4), round(v, 4)])
-    return {"gw": gw, "gh": gh, "cells": cells, "ratio": ratio,
+    return {"gw": ow, "gh": oh, "cells": cells, "ratio": ratio,
             "w": UDP_SOCK.get("w", 1920), "h": UDP_SOCK.get("h", 1080)}
 
 
