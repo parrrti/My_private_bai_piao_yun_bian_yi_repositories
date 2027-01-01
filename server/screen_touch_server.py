@@ -613,15 +613,18 @@ function project(p){const r=rot(p);const d=dist+r[2]; // 相机在 (0,0,-dist) �
 function fitCloud(){if(!pts.length)return;let cx=0,cy=0,cz=0;for(const p of pts){cx+=p[0];cy+=p[1];cz+=p[2];}
  cx/=pts.length;cy/=pts.length;cz/=pts.length;center=[cx,cy,cz];let m=0;for(const p of pts){const d=Math.hypot(p[0]-cx,p[1]-cy,p[2]-cz);if(d>m)m=d;}
  dist=m*1.8+0.15;fitted=true;}
-function fitTexture(){if(!imgEl.complete||!imgEl.naturalWidth)return;texW=imgEl.naturalWidth;texH=imgEl.naturalHeight;
- texCv.width=texW;texCv.height=texH;texCtx.drawImage(imgEl,0,0);texReady=true;}
-let mirrorTex=true;
-function textureColor(u,v){if(mirrorTex)u=1-u;if(!texReady)return null;const x=Math.max(0,Math.min(texW-1,Math.floor(u*texW)));
- const y=Math.max(0,Math.min(texH-1,Math.floor(v*texH)));const d=texCtx.getImageData(x,y,1,1).data;
- return [Math.min(255,d[0]*1.35+25),Math.min(255,d[1]*1.35+25),Math.min(255,d[2]*1.35+25)];}
+function fitTexture(){if(!imgEl.complete||!imgEl.naturalWidth)return;const w=imgEl.naturalWidth,h=imgEl.naturalHeight;
+ if(texReady&&w===texW&&h===texH&&imgEl._done===true){/*每次仍更新画面*/}
+ texW=w;texH=h;texCv.width=w;texCv.height=h;texCtx.drawImage(imgEl,0,0);
+ texPixels=texCtx.getImageData(0,0,w,h).data;texReady=true;rebuildColors();}
+let mirrorTex=true, texPixels=null, cols=[];
+function textureColor(u,v){if(mirrorTex)u=1-u;if(!texReady||!texPixels)return null;const x=Math.max(0,Math.min(texW-1,Math.floor(u*texW)));
+ const y=Math.max(0,Math.min(texH-1,Math.floor(v*texH)));const i=(y*texW+x)*4;const d=texPixels;
+ return [Math.min(255,d[i]*1.35+25),Math.min(255,d[i+1]*1.35+25),Math.min(255,d[i+2]*1.35+25)];}
+function rebuildColors(){cols=new Array(pts.length);for(let i=0;i<pts.length;i++){const p=pts[i];cols[i]=textureColor(p[3],p[4])||[120,180,220];}}
 function refreshImg(){const im=new Image();im.onload=()=>{imgEl.src=im.src;};im.src='/preview.jpg?t='+Date.now();}
 let grid=null, gw=0, gh=0;
-function rebuildPts(){pts=[];if(!grid)return;for(const c of grid){if(c)pts.push(c);}}
+function rebuildPts(){pts=[];if(!grid)return;for(const c of grid){if(c)pts.push(c);}rebuildColors();}
 function loadCloud(){fetch('/cloud').then(r=>r.json()).then(d=>{
  if(d.cells&&d.cells.length){grid=d.cells;gw=d.gw;gh=d.gh;rebuildPts();cloudTs=Date.now();
   if(!fitted)fitCloud();window.screenRatio=d.ratio||window.screenRatio||1.6;}
@@ -633,14 +636,16 @@ function draw(){
  moveCamera();
  const W=innerWidth,H=innerHeight;ctx.fillStyle='#111';ctx.fillRect(0,0,W,H);
  const f=Math.min(W,H)*0.85;
- // 点云 + 贴图着色
+ // 点云 + 贴图着色（颜色缓存，不在每帧读像素）
  if(pts.length){
-  const buf=[];for(const p of pts){const r=rot(p);const d=dist+r[2];if(d<=0.03)continue;
+  for(let i=0;i<pts.length;i++){
+   const p=pts[i];const r=rot(p);const d=dist+r[2];if(d<=0.03)continue;
    const sx=W/2+f*r[0]/d, sy=H/2-f*r[1]/d;
-   let col=textureColor(p[3],p[4]);if(!col)col=[120,180,220];
-   buf.push([sx,sy,d,col]);}
-  buf.sort((a,b)=>b[2]-a[2]);
-  for(const q of buf){ctx.fillStyle='rgb('+q[3][0]+','+q[3][1]+','+q[3][2]+')';const s=Math.max(2,Math.min(5,4.5*0.5/q[2]));ctx.fillRect(q[0]-s/2,q[1]-s/2,s,s);}
+   const col=cols[i]||[120,180,220];
+   ctx.fillStyle='rgb('+col[0]+','+col[1]+','+col[2]+')';
+   const s=Math.max(2,Math.min(5,4.5*0.5/d));
+   ctx.fillRect(sx-s/2,sy-s/2,s,s);
+  }
  }
  // 已点的平面点
  for(const p of planePts){const q=project(p);if(!q)continue;ctx.beginPath();ctx.arc(q[0],q[1],6,0,7);ctx.fillStyle='#0f0';ctx.fill();}
