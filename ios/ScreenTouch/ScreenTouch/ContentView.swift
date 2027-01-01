@@ -347,7 +347,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Section("AI 本地训练（前置）") {
-                    Stepper("训练轮数：\(engine.aiEpochs) 轮（越多越准也越慢）", value: $engine.aiEpochs, in: 50...3000, step: 50)
+                    Stepper("训练轮数：\(engine.aiEpochs) 轮（无上限，越多越准也越慢）", value: $engine.aiEpochs, in: 50...100000000, step: 50)
                     Text(engine.aiStatus)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
