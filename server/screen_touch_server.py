@@ -674,7 +674,7 @@ function rectCorners(){const C=rect.C,U=rect.U,Vv=rect.V,hw=rect.hw,hh=rect.hh;
          V.add(C,V.add(V.mul(U,hw),V.mul(Vv,hh))),V.add(C,V.add(V.mul(U,-hw),V.mul(Vv,hh)))].map(project);}
 let lastX=0,lastY=0,downMoved=0;
 cv.onmousedown=e=>{lastX=e.clientX;lastY=e.clientY;downMoved=0;drag=null;
- if(rect){const ci=nearCorner(e);if(ci>=0){drag={mode:'size',d0:Math.hypot(e.clientX-project(rect.C)[0],e.clientY-project(rect.C)[1]),hw:rect.hw};return;}
+ if(rect){const ci=nearCorner(e);if(ci>=0){drag={mode:'size',ci:ci,hw:rect.hw};return;}
   if(inRect(e)){drag={mode:'move'};return;}}
  drag={mode:'orbit'};};
 addEventListener('mouseup',()=>{drag=null;});
@@ -694,8 +694,26 @@ cv.onmousemove=e=>{if(!drag)return;const dx=e.clientX-lastX,dy=e.clientY-lastY;l
     const du=(dx*b[1]-dy*b[0])/det*step, dv=(a[0]*dy-a[1]*dx)/det*step;
     rect.C=V.add(C,V.add(V.mul(rect.U,du),V.mul(rect.V,dv)));}}
  } else if(drag.mode==='size'&&rect){
-  const qc=project(rect.C);if(qc){const dnow=Math.hypot(e.clientX-qc[0],e.clientY-qc[1]);
-   let nhw=rect.hw*(dnow/Math.max(5,drag.d0));nhw=Math.max(0.02,Math.min(3,nhw));rect.hw=nhw;rect.hh=nhw/rect.ratio;}}
+  // 拖动的那个角直接跟鼠标：在屏幕空间对 hw 做牛顿迭代，让角点投影贴住鼠标
+  const ci=drag.ci, sx=(ci===0||ci===3)?-1:1, sy=(ci<2)?-1:1;
+  const cornerAt=h=>{const p=V.add(rect.C,V.add(V.mul(rect.U,sx*h),V.mul(rect.V,sy*h/rect.ratio)));return project(p);};
+  let h=rect.hw;
+  for(let it=0;it<4;it++){
+   const q=cornerAt(h); if(!q)break;
+   const eps=Math.max(0.005,h*0.01);
+   const q2=cornerAt(h+eps); if(!q2)break;
+   const fx=q[0]-e.clientX, fy=q[1]-e.clientY;
+   const dfx=(q2[0]-q[0])/eps, dfy=(q2[1]-q[1])/eps;
+   const den=dfx*dfx+dfy*dfy;
+   if(den<1e-6)break;
+   let dh=-(fx*dfx+fy*dfy)/den;
+   if(dh>h*0.5)dh=h*0.5; if(dh<-h*0.5)dh=-h*0.5;
+   h+=dh;
+   if(Math.hypot(fx,fy)<1.5)break;
+  }
+  h=Math.max(0.02,Math.min(4,h));
+  rect.hw=h; rect.hh=h/rect.ratio;
+ }
 };
 cv.onwheel=e=>{e.preventDefault();if(rect&&(e.ctrlKey||e.shiftKey)){let nhw=rect.hw*(e.deltaY>0?1.06:0.94);rect.hw=Math.max(0.02,Math.min(3,nhw));rect.hh=rect.hw/rect.ratio;return;}
  dist*=e.deltaY>0?1.12:0.89;if(dist<0.08)dist=0.08;if(dist>20)dist=20;};
