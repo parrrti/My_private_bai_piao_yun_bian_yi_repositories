@@ -565,7 +565,7 @@ const cv=document.getElementById('c'),ctx=cv.getContext('2d');
 const imgEl=new Image();
 const texCv=document.createElement('canvas'),texCtx=texCv.getContext('2d',{willReadFrequently:true});
 let texW=0,texH=0;
-function resize(){cv.width=innerWidth*devicePixelRatio;cv.height=innerHeight*devicePixelRatio;ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);}
+function resize(){cv.width=innerWidth;cv.height=innerHeight;}
 addEventListener('resize',resize);resize();
 const V={
  add:(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]], sub:(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]],
@@ -652,15 +652,26 @@ function draw(){
  moveCamera();
  const W=innerWidth,H=innerHeight;ctx.fillStyle='#111';ctx.fillRect(0,0,W,H);
  const f=Math.min(W,H)*0.85;
- // 点云 + 贴图着色（颜色缓存，不在每帧读像素）
+ // 点云 + 贴图着色：按颜色分桶批量画路径，避免上万个 fillStyle 切换
  if(pts.length){
+  const buckets=new Map();
   for(let i=0;i<pts.length;i++){
    const p=pts[i];const r=rot(p);const d=dist+r[2];if(d<=0.03)continue;
    const sx=W/2+f*r[0]/d, sy=H/2-f*r[1]/d;
+   if(sx<-10||sx>W+10||sy<-10||sy>H+10)continue;
    const col=cols[i]||[120,180,220];
-   ctx.fillStyle='rgb('+col[0]+','+col[1]+','+col[2]+')';
+   const key=((col[0]>>4)<<8)|((col[1]>>4)<<4)|(col[2]>>4);
+   let b=buckets.get(key);
+   if(!b){b={c:col,a:[]};buckets.set(key,b);}
    const s=Math.max(2,Math.min(5,4.5*0.5/d));
-   ctx.fillRect(sx-s/2,sy-s/2,s,s);
+   b.a.push(sx,sy,s);
+  }
+  for(const b of buckets.values()){
+   ctx.fillStyle='rgb('+b.c[0]+','+b.c[1]+','+b.c[2]+')';
+   ctx.beginPath();
+   const a=b.a;
+   for(let j=0;j<a.length;j+=3){ctx.rect(a[j]-a[j+2]/2,a[j+1]-a[j+2]/2,a[j+2],a[j+2]);}
+   ctx.fill();
   }
  }
  // 已点的平面点
@@ -904,173 +915,195 @@ def set_screen_from_corners(corners):
         (sum(x*x for x in planeU) ** 0.5)*100, (sum(x*x for x in planeV) ** 0.5)*100), flush=True)
 
 
+def _frame_blobs(arr, gw, gh):
+    """从一帧深度网格提取检测区域内的连通团（含降噪后的世界坐标和屏幕归一化坐标）。"""
+    O, U, V, N = SCREEN["origin"], SCREEN["u"], SCREEN["v"], SCREEN["n"]
+    uu, vv, camSide = SCREEN["uu"], SCREEN["vv"], SCREEN["camSide"]
+    enter, zone = STATE["enter"], STATE["zone"]
+    top = enter + zone
+    mask = [False] * (gw * gh)
+    for gy in range(gh):
+        ny = (gy + 0.5) / gh
+        base = gy * gw
+        for gx in range(gw):
+            d = arr[base + gx]
+            if d <= 0.05:
+                continue
+            nx = (gx + 0.5) / gw
+            w = depth_unproject(d, nx, ny)
+            if w is None:
+                continue
+            rel = _sub(w, O)
+            sd = _dot(rel, N) * camSide
+            if sd <= enter or sd >= top:
+                continue
+            a = _dot(rel, U) / uu
+            b = _dot(rel, V) / vv
+            if -0.02 <= a <= 1.02 and -0.02 <= b <= 1.02:
+                mask[base + gx] = True
+    mask2 = [False] * (gw * gh)
+    for gy in range(gh):
+        base = gy * gw
+        for gx in range(gw):
+            c = 0
+            for dy in (-1, 0, 1):
+                yy = gy + dy
+                if yy < 0 or yy >= gh:
+                    continue
+                row = yy * gw
+                for dx in (-1, 0, 1):
+                    xx = gx + dx
+                    if 0 <= xx < gw and mask[row + xx]:
+                        c += 1
+            if c >= 3:
+                mask2[base + gx] = True
+    seen = bytearray(gw * gh)
+    blobs = []
+    for idx in range(gw * gh):
+        if not mask2[idx] or seen[idx]:
+            continue
+        stack = [idx]
+        seen[idx] = 1
+        pts = []
+        while stack:
+            cur = stack.pop()
+            cy = cur // gw
+            cx = cur % gw
+            pts.append((cx, cy))
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx2, ny2 = cx + dx, cy + dy
+                if 0 <= nx2 < gw and 0 <= ny2 < gh:
+                    ni = ny2 * gw + nx2
+                    if mask2[ni] and not seen[ni]:
+                        seen[ni] = 1
+                        stack.append(ni)
+        if not (2 <= len(pts) <= 500):
+            continue
+        sx = sy = sz = 0.0
+        sa = sb = 0.0
+        nvalid = 0
+        for cx, cy in pts:
+            d = arr[cy * gw + cx]
+            nx = (cx + 0.5) / gw
+            ny = (cy + 0.5) / gh
+            w = depth_unproject(d, nx, ny)
+            if w is None:
+                continue
+            sx += w[0]; sy += w[1]; sz += w[2]
+            rel = _sub(w, O)
+            sa += _dot(rel, U) / uu
+            sb += _dot(rel, V) / vv
+            nvalid += 1
+        if nvalid == 0:
+            continue
+        world = (sx / nvalid, sy / nvalid, sz / nvalid)
+        a = sa / nvalid
+        b = sb / nvalid
+        if DEPTH.get("flipX", True):
+            a = 1.0 - a
+        if DEPTH.get("flipY", True):
+            b = 1.0 - b
+        a = min(max(a, 0.0), 1.0)
+        b = min(max(b, 0.0), 1.0)
+        blobs.append({"world": world, "x": a, "y": b, "area": len(pts)})
+    return blobs
+
+
 def detect_loop():
-    """纯服务端处理：深度降噪 → 检测区域聚类 → 去抖/平滑跟踪 → 直接注入。"""
+    """服务端 60Hz 输出：每来一帧深度更新目标，帧间线性插值出平滑触点再注入。"""
+    last_depth_ts = [0.0]
+    last_out = []
     while True:
-        time.sleep(1.0 / 30.0)
+        time.sleep(1.0 / 60.0)
         try:
             if not SCREEN["selected"] or DEPTH["arr"] is None or STATE["inj"] is None:
                 continue
-            if time.time() - DEPTH["ts"] > 0.5:
-                if TRACKS:
+            now = time.time()
+            if now - DEPTH["ts"] > 0.6:
+                if TRACKS or last_out:
                     STATE["inj"].apply([])
                     STATE["prev_n"] = 0
                     TRACKS.clear()
+                    last_out = []
                 continue
-            raw = DEPTH["arr"]
             gw, gh = DEPTH["gw"], DEPTH["gh"]
-            # 1) 时间降噪：同位置深度 EMA（变化过大说明是不同物体，不混）
-            prev = DENOISE["prev"]
-            if prev is None or DENOISE["w"] != gw or DENOISE["h"] != gh:
-                prev = [0.0] * (gw * gh)
-                DENOISE["prev"] = prev
-                DENOISE["w"] = gw
-                DENOISE["h"] = gh
-            arr = [0.0] * (gw * gh)
-            for i in range(gw * gh):
-                d = raw[i]
-                pd = prev[i]
-                if d > 0.05:
-                    if pd > 0.05 and abs(d - pd) < 0.05:
-                        arr[i] = pd * 0.45 + d * 0.55
-                    else:
-                        arr[i] = d
-                prev[i] = arr[i]
-
-            O, U, V, N = SCREEN["origin"], SCREEN["u"], SCREEN["v"], SCREEN["n"]
-            uu, vv, camSide = SCREEN["uu"], SCREEN["vv"], SCREEN["camSide"]
-            enter, zone = STATE["enter"], STATE["zone"]
-            top = enter + zone
-            mask = [False] * (gw * gh)
-            for gy in range(gh):
-                ny = (gy + 0.5) / gh
-                base = gy * gw
-                for gx in range(gw):
-                    d = arr[base + gx]
-                    if d <= 0.05:
-                        continue
-                    nx = (gx + 0.5) / gw
-                    w = depth_unproject(d, nx, ny)
-                    if w is None:
-                        continue
-                    rel = _sub(w, O)
-                    sd = _dot(rel, N) * camSide
-                    if sd <= enter or sd >= top:
-                        continue
-                    a = _dot(rel, U) / uu
-                    b = _dot(rel, V) / vv
-                    if -0.02 <= a <= 1.02 and -0.02 <= b <= 1.02:
-                        mask[base + gx] = True
-            # 2) 空间降噪：3x3 多数滤波（去孤立噪点，保留成片物体）
-            mask2 = [False] * (gw * gh)
-            for gy in range(gh):
-                base = gy * gw
-                for gx in range(gw):
-                    c = 0
-                    for dy in (-1, 0, 1):
-                        yy = gy + dy
-                        if yy < 0 or yy >= gh:
+            if DEPTH["ts"] != last_depth_ts[0]:
+                last_depth_ts[0] = DEPTH["ts"]
+                raw = DEPTH["arr"]
+                prev = DENOISE["prev"]
+                if prev is None or DENOISE["w"] != gw or DENOISE["h"] != gh:
+                    prev = [0.0] * (gw * gh)
+                    DENOISE["prev"] = prev
+                    DENOISE["w"] = gw
+                    DENOISE["h"] = gh
+                arr = [0.0] * (gw * gh)
+                for i in range(gw * gh):
+                    d = raw[i]
+                    pd = prev[i]
+                    if d > 0.05:
+                        if pd > 0.05 and abs(d - pd) < 0.05:
+                            arr[i] = pd * 0.45 + d * 0.55
+                        else:
+                            arr[i] = d
+                    prev[i] = arr[i]
+                blobs = _frame_blobs(arr, gw, gh)
+                used = set()
+                new_tracks = {}
+                for b in blobs:
+                    best = None
+                    bestd = 0.06
+                    for tid, tr in TRACKS.items():
+                        if tid in used:
                             continue
-                        row = yy * gw
-                        for dx in (-1, 0, 1):
-                            xx = gx + dx
-                            if 0 <= xx < gw and mask[row + xx]:
-                                c += 1
-                    if c >= 3:
-                        mask2[base + gx] = True
-            seen = bytearray(gw * gh)
-            blobs = []
-            for idx in range(gw * gh):
-                if not mask2[idx] or seen[idx]:
-                    continue
-                stack = [idx]
-                seen[idx] = 1
-                pts = []
-                while stack:
-                    cur = stack.pop()
-                    cy = cur // gw
-                    cx = cur % gw
-                    pts.append((cx, cy))
-                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                        nx2, ny2 = cx + dx, cy + dy
-                        if 0 <= nx2 < gw and 0 <= ny2 < gh:
-                            ni = ny2 * gw + nx2
-                            if mask2[ni] and not seen[ni]:
-                                seen[ni] = 1
-                                stack.append(ni)
-                if not (2 <= len(pts) <= 500):
-                    continue
-                sx = sy = sz = 0.0
-                sa = sb = 0.0
-                nvalid = 0
-                for cx, cy in pts:
-                    d = arr[cy * gw + cx]
-                    nx = (cx + 0.5) / gw
-                    ny = (cy + 0.5) / gh
-                    w = depth_unproject(d, nx, ny)
-                    if w is None:
+                        dd = sum((tr["world"][k] - b["world"][k]) ** 2 for k in range(3)) ** 0.5
+                        if dd < bestd:
+                            bestd = dd
+                            best = tid
+                    if best is None:
+                        tid = NEXT_ID[0]
+                        NEXT_ID[0] += 1
+                        tr = {"id": tid, "world": b["world"],
+                              "px": b["x"], "py": b["y"], "x": b["x"], "y": b["y"],
+                              "pts": now, "pts0": now,
+                              "first": now, "last": now}
+                    else:
+                        used.add(best)
+                        old = TRACKS[best]
+                        tr = {"id": best,
+                              "world": tuple(old["world"][k] * 0.5 + b["world"][k] * 0.5 for k in range(3)),
+                              "px": old["x"], "py": old["y"],
+                              "x": old["x"] * 0.5 + b["x"] * 0.5,
+                              "y": old["y"] * 0.5 + b["y"] * 0.5,
+                              "pts": old["pts"], "pts0": now,
+                              "first": old["first"], "last": now}
+                    new_tracks[tr["id"]] = tr
+                for tid, old in TRACKS.items():
+                    if tid in new_tracks:
                         continue
-                    sx += w[0]; sy += w[1]; sz += w[2]
-                    rel = _sub(w, O)
-                    sa += _dot(rel, U) / uu
-                    sb += _dot(rel, V) / vv
-                    nvalid += 1
-                if nvalid == 0:
-                    continue
-                world = (sx / nvalid, sy / nvalid, sz / nvalid)
-                a = sa / nvalid
-                b = sb / nvalid
-                if DEPTH.get("flipX", True):
-                    a = 1.0 - a
-                if DEPTH.get("flipY", True):
-                    b = 1.0 - b
-                a = min(max(a, 0.0), 1.0)
-                b = min(max(b, 0.0), 1.0)
-                blobs.append({"world": world, "x": a, "y": b, "area": len(pts)})
-            # 3) 跟踪：失配保留 0.12s（防抖不闪断），位置 EMA 平滑
-            now = time.time()
-            used = set()
-            new_tracks = {}
-            for b in blobs:
-                best = None
-                bestd = 0.06
-                for tid, tr in TRACKS.items():
-                    if tid in used:
-                        continue
-                    dd = sum((tr["world"][k] - b["world"][k]) ** 2 for k in range(3)) ** 0.5
-                    if dd < bestd:
-                        bestd = dd
-                        best = tid
-                if best is None:
-                    tid = NEXT_ID[0]
-                    NEXT_ID[0] += 1
-                    tr = {"id": tid, "world": b["world"], "x": b["x"], "y": b["y"],
-                          "first": now, "last": now, "ok": True}
-                else:
-                    used.add(best)
-                    old = TRACKS[best]
-                    tr = {"id": best,
-                          "world": tuple(old["world"][k] * 0.5 + b["world"][k] * 0.5 for k in range(3)),
-                          "x": old["x"] * 0.5 + b["x"] * 0.5,
-                          "y": old["y"] * 0.5 + b["y"] * 0.5,
-                          "first": old["first"], "last": now, "ok": True}
-                new_tracks[tr["id"]] = tr
-            for tid, old in TRACKS.items():
-                if tid in new_tracks:
-                    continue
-                if now - old["last"] <= 0.12:
-                    tr = dict(old)
-                    tr["ok"] = False
-                    new_tracks[tid] = tr
-            TRACKS.clear()
-            TRACKS.update(new_tracks)
+                    if now - old["last"] <= 0.15:
+                        tr = dict(old)
+                        tr["px"] = old["x"]; tr["py"] = old["y"]
+                        tr["pts0"] = now
+                        new_tracks[tid] = tr
+                TRACKS.clear()
+                TRACKS.update(new_tracks)
+
+            # 帧间线性插值：从上帧目标 (px,py) 线性走到本帧目标 (x,y)，时长约一帧深度间隔
             emitted = []
             for tr in TRACKS.values():
-                if now - tr["first"] >= 0.05:
-                    emitted.append(tr)
+                if now - tr["first"] < 0.05:
+                    continue
+                dur = max(0.06, min(0.35, tr["pts0"] - tr["pts"]))
+                frac = min(1.15, max(0.0, (now - tr["pts0"]) / dur))
+                ox = tr["px"] + (tr["x"] - tr["px"]) * frac
+                oy = tr["py"] + (tr["y"] - tr["py"]) * frac
+                tr["ox"] = min(max(ox, 0.0), 1.0)
+                tr["oy"] = min(max(oy, 0.0), 1.0)
+                emitted.append(tr)
             if len(emitted) > 4:
-                emitted = sorted(emitted, key=lambda t: t["x"])[:4]
-            fingers = [{"id": t["id"], "x": t["x"], "y": t["y"], "down": True} for t in emitted]
+                emitted = sorted(emitted, key=lambda t: t["ox"])[:4]
+            fingers = [{"id": t["id"], "x": round(t["ox"], 4), "y": round(t["oy"], 4), "down": True}
+                       for t in emitted]
             prev_n = STATE.get("prev_n", 0)
             if len(fingers) != prev_n:
                 STATE["prev_n"] = len(fingers)
