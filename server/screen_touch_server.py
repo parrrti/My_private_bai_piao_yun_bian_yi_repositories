@@ -853,11 +853,9 @@ document.getElementById('aiInfer').onclick=()=>{
 };
 addEventListener('keydown',e=>{
  if(e.code==='Space'&&aiActive){e.preventDefault();
-  const t=AI_TARGETS[aiIdx];
-  aiPost({action:'sample',x:t[0],y:t[1]}).then(()=>{
-   aiRep++;if(aiRep>=2){aiRep=0;aiIdx++;}
-   if(aiIdx>=AI_TARGETS.length){aiActive=false;document.getElementById('aiHint').textContent='采集完成！点「训练」开始手机端 Metal 训练';aiPost({action:'hidetarget'});}
-   else {aiPrompt();aiPost({action:'target',x:AI_TARGETS[aiIdx][0],y:AI_TARGETS[aiIdx][1]});}
+  aiPost({action:'sample'}).then(x=>{
+   if(x.ok){document.getElementById('aiHint').textContent=x.t;
+    if(x.t.indexOf('完成')>=0){aiActive=false;aiPost({action:'hidetarget'});}}
   });
  }
 });
@@ -1209,15 +1207,21 @@ def make_viewer_handler(args):
                         self._send(200, "text/plain", "ok")
                         return
                     if act == "hidetarget":
+                        AI_SEQ["active"] = False
                         pattern_control(False)
                         self._send(200, "text/plain", "ok")
                         return
                     if act == "start":
                         msg["cmd"] = "aistart"
+                        AI_SEQ.update({"active": True, "idx": 0, "rep": 0})
+                        PATTERN_STATE["target"] = tuple(AI_TARGET_GRID[0])
+                        AI_STATUS["json"] = {"msg": "采集开始：把手指放到电脑屏幕白色圆点上，按空格确认"}
                     elif act == "sample":
-                        msg["cmd"] = "sample"
-                        msg["x"] = float(req.get("x", 0.5))
-                        msg["y"] = float(req.get("y", 0.5))
+                        out = ai_next_sample()
+                        self._send(200, "text/plain", out)
+                        return
+                    elif act == "reseq":
+                        AI_SEQ.update({"active": False, "idx": 0, "rep": 0})
                     elif act == "train":
                         msg["cmd"] = "aitrain"
                     elif act == "infer":
@@ -1320,6 +1324,45 @@ def udp_send_to_phone(obj):
         except Exception:
             pass
     return False
+
+
+AI_TARGET_GRID = [[1/6, 1/6], [0.5, 1/6], [5/6, 1/6],
+                  [1/6, 0.5], [0.5, 0.5], [5/6, 0.5],
+                  [1/6, 5/6], [0.5, 5/6], [5/6, 5/6]]
+AI_SEQ = {"active": False, "idx": 0, "rep": 0}
+AI_REPS = 2
+
+
+def ai_next_sample():
+    """服务端维护采集序列：发 sample 给手机，并切到下一个目标（全屏窗口按空格也会调这里）。"""
+    if not AI_SEQ["active"]:
+        return "当前不在采集状态"
+    idx = AI_SEQ["idx"]
+    tx, ty = AI_TARGET_GRID[idx]
+    udp_send_to_phone({"t": int(time.time() * 1000), "cmd": "sample", "x": tx, "y": ty})
+    AI_SEQ["rep"] += 1
+    msg = "已采集 目标(%d,%d) 第%d/%d次" % (idx % 3 + 1, idx // 3 + 1, AI_SEQ["rep"], AI_REPS)
+    print("✓ " + msg, flush=True)
+    if AI_SEQ["rep"] >= AI_REPS:
+        AI_SEQ["rep"] = 0
+        AI_SEQ["idx"] += 1
+    if AI_SEQ["idx"] >= len(AI_TARGET_GRID):
+        AI_SEQ["active"] = False
+        PATTERN_STOP.set()
+        PATTERN_STATE["on"] = False
+        PATTERN_STATE["target"] = None
+        msg = "采集完成（9 个目标×%d 次）！回网页点「训练」" % AI_REPS
+        AI_STATUS["json"] = {"msg": msg}
+        print("✓ " + msg, flush=True)
+    else:
+        nxt = AI_TARGET_GRID[AI_SEQ["idx"]]
+        PATTERN_STATE["target"] = (nxt[0], nxt[1])
+        nxt_msg = "下一个目标：屏幕 (%d,%d)（%d/9，第%d/%d次）" % (
+            AI_SEQ["idx"] % 3 + 1, AI_SEQ["idx"] // 3 + 1,
+            AI_SEQ["idx"] + 1, AI_SEQ["rep"] + 1, AI_REPS)
+        AI_STATUS["json"] = {"msg": "已采集，" + nxt_msg}
+        msg = "请把手指放到屏幕 " + nxt_msg
+    return msg
 
 
 def start_viewer(args):
@@ -1533,6 +1576,12 @@ def _show_pattern_win32(stop_event):
             gdi32.DeleteObject(brush)
             user32.EndPaint(hwnd, ctypes.byref(ps))
             return 0
+        if msg == 0x0100 and wparam == 0x20:  # Space：确认采集
+            try:
+                ai_next_sample()
+            except Exception as exc:
+                print("sample err:", exc, flush=True)
+            return 0
         if msg == 0x0100 and wparam == 0x1B:  # Esc
             stop_event.set()
             return 0
@@ -1584,6 +1633,7 @@ def _show_pattern_tk(stop_event):
     canvas = tk.Canvas(root, bg="black", highlightthickness=0)
     canvas.pack(fill="both", expand=True)
     root.bind("<Escape>", lambda e: stop_event.set())
+    root.bind("<space>", lambda e: ai_next_sample())
     last_sig = [None]
 
     def watch():
