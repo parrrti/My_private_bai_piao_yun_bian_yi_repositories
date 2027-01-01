@@ -479,7 +479,7 @@ DEPTH_CHUNKS = {}
 MIRROR = {"x": True}   # 前置画面整体水平镜像（点云几何和贴图一起镜像，坐标系统一用镜像后的）
 SCREEN = {"origin": None, "u": None, "v": None, "n": None, "uu": 1.0, "vv": 1.0,
           "camSide": 1.0, "zoom": 1.0, "selected": False}
-STATE = {"enter": 0.005, "zone": 0.02, "inj": None, "last_print": 0.0, "flipX": False, "flipY": False}
+STATE = {"enter": 0.005, "zone": 0.02, "inj": None, "last_print": 0.0, "flipX": False, "flipY": True}
 TRACKS = {}
 NEXT_ID = [100]
 DENOISE = {"prev": None, "w": 0, "h": 0}
@@ -1649,8 +1649,8 @@ def main():
     ap.add_argument("--no-pause", action="store_true", help="出错退出时不暂停")
     ap.add_argument("--mouse", action="store_true", help="兼容旧参数（现在默认就是鼠标注入）")
     ap.add_argument("--touch", action="store_true", help="Windows: 改用 InjectTouchInput 原生触摸注入（默认 SendInput 鼠标）")
-    ap.add_argument("--flip-x", action="store_true", help="触控 X 左右翻转（默认不翻，和点云选区一致）")
-    ap.add_argument("--flip-y", action="store_true", help="触控 Y 上下翻转（默认不翻）")
+    ap.add_argument("--flip-x", action="store_true", help="触控 X 左右翻转（默认不翻）")
+    ap.add_argument("--no-flip-y", action="store_true", help="触控 Y 不再上下翻转（默认上下翻转）")
     ap.add_argument("--enter-mm", type=float, default=5.0, help="检测区域起点（离屏幕平面多少 mm 开始算触控）")
     ap.add_argument("--zone-mm", type=float, default=20.0, help="检测区域厚度 mm（默认 20mm）")
     ap.add_argument("--viewer-port", type=int, default=8766, help="点云选屏幕网页端口（默认 8766）")
@@ -1699,7 +1699,7 @@ def main():
     STATE["enter"] = max(0.0005, args.enter_mm / 1000.0)
     STATE["zone"] = max(0.002, args.zone_mm / 1000.0)
     STATE["flipX"] = bool(getattr(args, "flip_x", False))
-    STATE["flipY"] = bool(getattr(args, "flip_y", False))
+    STATE["flipY"] = not bool(getattr(args, "no_flip_y", False))
     threading.Thread(target=detect_loop, daemon=True).start()
     if not getattr(args, "no_viewer", False):
         start_viewer(args)
