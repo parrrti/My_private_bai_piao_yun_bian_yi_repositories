@@ -794,6 +794,177 @@ def build_textured_cloud():
             "w": UDP_SOCK.get("w", 1920), "h": UDP_SOCK.get("h", 1080)}
 
 
+def set_screen_from_corners(corners):
+    """用四角 3D 点建立屏幕平面（按电脑屏幕比例矫正）。"""
+    p0, p1, p2, p3 = corners
+    ratio = max(0.1, float(UDP_SOCK.get("w", 1920)) / max(1.0, float(UDP_SOCK.get("h", 1080))))
+    u = _sub(p1, p0)
+    v = _sub(p2, p0)
+    w = (sum(x*x for x in u) ** 0.5 + sum(x*x for x in _sub(p3, p2)) ** 0.5) / 2
+    h = (sum(x*x for x in v) ** 0.5 + sum(x*x for x in _sub(p3, p1)) ** 0.5) / 2
+    if w < 0.02 or h < 0.02:
+        raise ValueError("四角太近，重新选")
+    c = ((p0[0]+p1[0]+p2[0]+p3[0]) / 4, (p0[1]+p1[1]+p2[1]+p3[1]) / 4, (p0[2]+p1[2]+p2[2]+p3[2]) / 4)
+    eu = _norm(_sub(p1, p0))
+    n = _norm(_cross(_sub(p1, p0), _sub(p2, p0)))
+    ev = _norm(_cross(n, eu))
+    if _dot(ev, _sub(p2, p0)) < 0:
+        ev = (-ev[0], -ev[1], -ev[2])
+    hw = w / 2
+    hh = (w / ratio) / 2
+    tl = (c[0] - eu[0]*hw - ev[0]*hh, c[1] - eu[1]*hw - ev[1]*hh, c[2] - eu[2]*hw - ev[2]*hh)
+    tr = (c[0] + eu[0]*hw - ev[0]*hh, c[1] + eu[1]*hw - ev[1]*hh, c[2] + eu[2]*hw - ev[2]*hh)
+    bl = (c[0] - eu[0]*hw + ev[0]*hh, c[1] - eu[1]*hw + ev[1]*hh, c[2] - eu[2]*hw + ev[2]*hh)
+    planeU = _sub(tr, tl)
+    planeV = _sub(bl, tl)
+    planeN = _norm(_cross(planeU, planeV))
+    camSide = 1.0 if _dot((-tl[0], -tl[1], -tl[2]), planeN) >= 0 else -1.0
+    SCREEN.update({"origin": tl, "u": planeU, "v": planeV, "n": planeN,
+                   "uu": _dot(planeU, planeU), "vv": _dot(planeV, planeV),
+                   "camSide": camSide, "selected": True})
+    TRACKS.clear()
+    print("✓ 屏幕已锁定：屏幕 %.0f×%.0f cm" % (
+        (sum(x*x for x in planeU) ** 0.5)*100, (sum(x*x for x in planeV) ** 0.5)*100), flush=True)
+
+
+def detect_loop():
+    """纯服务端处理：拿手机发来的深度网格做检测区域聚类，算出触点直接注入。"""
+    while True:
+        time.sleep(1.0 / 30.0)
+        try:
+            if not SCREEN["selected"] or DEPTH["arr"] is None or STATE["inj"] is None:
+                continue
+            if time.time() - DEPTH["ts"] > 0.5:
+                if TRACKS:
+                    STATE["inj"].apply([])
+                    TRACKS.clear()
+                continue
+            arr = DEPTH["arr"]
+            gw, gh = DEPTH["gw"], DEPTH["gh"]
+            O, U, V, N = SCREEN["origin"], SCREEN["u"], SCREEN["v"], SCREEN["n"]
+            uu, vv, camSide = SCREEN["uu"], SCREEN["vv"], SCREEN["camSide"]
+            enter, zone = STATE["enter"], STATE["zone"]
+            top = enter + zone
+            mask = [False] * (gw * gh)
+            for gy in range(gh):
+                ny = (gy + 0.5) / gh
+                base = gy * gw
+                for gx in range(gw):
+                    d = arr[base + gx]
+                    if d <= 0.05:
+                        continue
+                    nx = (gx + 0.5) / gw
+                    w = depth_unproject(d, nx, ny)
+                    if w is None:
+                        continue
+                    rel = _sub(w, O)
+                    sd = _dot(rel, N) * camSide
+                    if sd <= enter or sd >= top:
+                        continue
+                    a = _dot(rel, U) / uu
+                    b = _dot(rel, V) / vv
+                    if -0.02 <= a <= 1.02 and -0.02 <= b <= 1.02:
+                        mask[base + gx] = True
+            seen = bytearray(gw * gh)
+            blobs = []
+            for idx in range(gw * gh):
+                if not mask[idx] or seen[idx]:
+                    continue
+                stack = [idx]
+                seen[idx] = 1
+                pts = []
+                while stack:
+                    cur = stack.pop()
+                    cy = cur // gw
+                    cx = cur % gw
+                    pts.append((cx, cy))
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        nx2, ny2 = cx + dx, cy + dy
+                        if 0 <= nx2 < gw and 0 <= ny2 < gh:
+                            ni = ny2 * gw + nx2
+                            if mask[ni] and not seen[ni]:
+                                seen[ni] = 1
+                                stack.append(ni)
+                if not (1 <= len(pts) <= 500):
+                    continue
+                sx = sy = sz = 0.0
+                sa = sb = 0.0
+                nvalid = 0
+                for cx, cy in pts:
+                    d = arr[cy * gw + cx]
+                    nx = (cx + 0.5) / gw
+                    ny = (cy + 0.5) / gh
+                    w = depth_unproject(d, nx, ny)
+                    if w is None:
+                        continue
+                    sx += w[0]; sy += w[1]; sz += w[2]
+                    rel = _sub(w, O)
+                    sa += _dot(rel, U) / uu
+                    sb += _dot(rel, V) / vv
+                    nvalid += 1
+                if nvalid == 0:
+                    continue
+                world = (sx / nvalid, sy / nvalid, sz / nvalid)
+                a = sa / nvalid
+                b = sb / nvalid
+                if DEPTH.get("flipX", True):
+                    a = 1.0 - a
+                if DEPTH.get("flipY", True):
+                    b = 1.0 - b
+                a = min(max(a, 0.0), 1.0)
+                b = min(max(b, 0.0), 1.0)
+                blobs.append({"world": world, "x": a, "y": b, "area": len(pts)})
+            now = time.time()
+            used = set()
+            new_tracks = []
+            emitted = []
+            for b in blobs:
+                best = None
+                bestd = 0.06
+                for tid, tr in TRACKS.items():
+                    if tid in used:
+                        continue
+                    dd = sum((tr["world"][k] - b["world"][k]) ** 2 for k in range(3)) ** 0.5
+                    if dd < bestd:
+                        bestd = dd
+                        best = tid
+                if best is None:
+                    tid = NEXT_ID[0]
+                    NEXT_ID[0] += 1
+                    tr = {"id": tid, "world": b["world"], "x": b["x"], "y": b["y"],
+                          "first": now, "last": now}
+                else:
+                    used.add(best)
+                    tr = TRACKS[best]
+                    tr["world"] = tuple((tr["world"][k] * 0.5 + b["world"][k] * 0.5) for k in range(3))
+                    tr["x"] = b["x"]
+                    tr["y"] = b["y"]
+                    tr["last"] = now
+                new_tracks.append(tr)
+            nxt = {}
+            for tr in new_tracks:
+                nxt[tr["id"]] = tr
+                if now - tr["first"] >= 0.04 and now - tr["last"] < 0.08:
+                    emitted.append(tr)
+            TRACKS.clear()
+            TRACKS.update(nxt)
+            if len(emitted) > 4:
+                emitted = sorted(emitted, key=lambda t: t["x"])[:4]
+            fingers = [{"id": t["id"], "x": t["x"], "y": t["y"], "down": True} for t in emitted]
+            prev_n = STATE.get("prev_n", 0)
+            if len(fingers) != prev_n:
+                STATE["prev_n"] = len(fingers)
+                if fingers:
+                    print("✓ 触摸检测：%d 个物体在检测区域 %s" % (
+                        len(fingers),
+                        " ".join("(%.2f,%.2f)" % (f["x"], f["y"]) for f in fingers)), flush=True)
+                else:
+                    print("✓ 检测区域已清空（抬起）", flush=True)
+            STATE["inj"].apply(fingers)
+        except Exception as exc:
+            print("detect err:", exc, flush=True)
+
+
 def make_viewer_handler(args):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
