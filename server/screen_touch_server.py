@@ -476,6 +476,7 @@ DEPTH = {"arr": None, "gw": 0, "gh": 0, "dw": 0, "dh": 0,
          "fx": 0.0, "fy": 0.0, "cx": 0.0, "cy": 0.0, "ts": 0.0,
          "flipX": True, "flipY": True}
 DEPTH_CHUNKS = {}
+MIRROR = {"x": True}   # 前置画面整体水平镜像（点云几何和贴图一起镜像，坐标系统一用镜像后的）
 SCREEN = {"origin": None, "u": None, "v": None, "n": None, "uu": 1.0, "vv": 1.0,
           "camSide": 1.0, "zoom": 1.0, "selected": False}
 STATE = {"enter": 0.005, "zone": 0.02, "inj": None, "last_print": 0.0}
@@ -507,7 +508,10 @@ def depth_unproject(d, nx, ny):
         return None
     px = nx * W
     py = ny * H
-    return ((px - cx) / fx * d, (py - cy) / fy * d, d)
+    x = (px - cx) / fx * d
+    if MIRROR["x"]:
+        x = -x
+    return (x, (py - cy) / fy * d, d)
 
 
 def depth_sample(nx, ny):
