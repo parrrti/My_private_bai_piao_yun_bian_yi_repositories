@@ -134,12 +134,25 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         if let calib = depthData.cameraCalibrationData {
             let m = calib.intrinsicMatrix
             let ref = calib.intrinsicMatrixReferenceDimensions
-            let sx = ref.width > 0 ? Float(dw) / Float(ref.width) : 1
-            let sy = ref.height > 0 ? Float(dh) / Float(ref.height) : 1
-            let bfx = m.columns.0.x * sx
-            let bfy = m.columns.1.y * sy
-            let bcx = m.columns.2.x * sx
-            let bcy = m.columns.2.y * sy
+            let refW = Float(ref.width), refH = Float(ref.height)
+            let bfx: Float, bfy: Float, bcx: Float, bcy: Float
+            if refW > 0 && refH > 0 && ((dw > dh) != (ref.width > ref.height)) {
+                // 深度图缓冲方向与标定参考方向相差 90°：转置内参并分别按宽高缩放，避免约 2 倍拉伸
+                bfx = m.columns.1.y * (Float(dw) / refH)
+                bfy = m.columns.0.x * (Float(dh) / refW)
+                var cx2 = m.columns.2.y * (Float(dw) / refH)
+                var cy2 = m.columns.2.x * (Float(dh) / refW)
+                if cx2 < 0 || cx2 > Float(dw) { cx2 = Float(dw) - cx2 }
+                if cy2 < 0 || cy2 > Float(dh) { cy2 = Float(dh) - cy2 }
+                bcx = cx2; bcy = cy2
+            } else {
+                let sx = refW > 0 ? Float(dw) / refW : 1
+                let sy = refH > 0 ? Float(dh) / refH : 1
+                bfx = m.columns.0.x * sx
+                bfy = m.columns.1.y * sy
+                bcx = m.columns.2.x * sx
+                bcy = m.columns.2.y * sy
+            }
             frontBaseFx = bfx
             let z = Float(camZoom)
             frontIntrinsics = (bfx * z, bfy * z, bcx, bcy)
