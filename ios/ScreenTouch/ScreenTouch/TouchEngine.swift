@@ -136,6 +136,23 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     var previewFrameId = 0
     var lastDepthSent: TimeInterval = 0
     var depthFrameId = 0
+    @Published var aiEpochs: Int = 300 {
+        didSet { if !initializing { UserDefaults.standard.set(aiEpochs, forKey: "aiEpochs") } }
+    }
+    @Published var aiReady = false
+    @Published var aiStatus: String = "AI 未训练"
+    @Published var aiInferOn = false
+    struct AIPlane { var o: simd_float3; var u: simd_float3; var v: simd_float3; var n: simd_float3; var uu: Float; var vv: Float; var camSide: Float; var flipX: Bool; var flipY: Bool; var enter: Float; var zone: Float }
+    var aiPlane: AIPlane?
+    var aiCollecting = false
+    var aiXs: [[Float]] = []
+    var aiYs: [[Float]] = []
+    var aiLastNeg: TimeInterval = 0
+    var aiDown = false
+    var aiSX: Float = 0.5
+    var aiSY: Float = 0.5
+    var aiModel = LocalAIModel()
+    var aiTrainBusy = false
     @Published var frontZoneDepth: Float = 0.02 {
         didSet { if !initializing { UserDefaults.standard.set(frontZoneDepth, forKey: "frontZoneDepth") } }
     }
