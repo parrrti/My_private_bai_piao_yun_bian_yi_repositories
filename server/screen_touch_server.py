@@ -834,16 +834,17 @@ function aiPost(body){return fetch('/ai',{method:'POST',body:JSON.stringify(body
 function aiPrompt(){
  if(!aiActive)return;
  const t=AI_TARGETS[aiIdx];
- document.getElementById('aiHint').textContent='AI采集：把手指放到屏幕目标 '+AI_TARGETS[aiIdx].length+' ('+(aiIdx+1)+'/9, 第'+(aiRep+1)+'/2次)，放好后按空格确认';
+ document.getElementById('aiHint').textContent='AI采集：把手指放到电脑屏幕目标 '+((aiIdx%3)+1)+','+((Math.floor(aiIdx/3))+1)+'（'+(aiIdx+1)+'/9，第'+(aiRep+1)+'/2次），放好后按空格确认';
 }
 document.getElementById('aiStart').onclick=()=>{
  aiPost({action:'start'}).then(x=>{
   if(!x.ok){document.getElementById('aiHint').textContent='AI采集失败：'+x.t;return;}
-  aiActive=true;aiIdx=0;aiRep=0;aiPrompt();document.getElementById('aiInfer').disabled=true;
+  aiActive=true;aiIdx=0;aiRep=0;aiPrompt();document.getElementById('aiInfer').disabled=true;document.getElementById('aiSt').textContent='已发送采集指令，等手机回应（手机需装 2.5.0 IPA）…';
+  aiPost({action:'target',x:AI_TARGETS[0][0],y:AI_TARGETS[0][1]});
  });
 };
 document.getElementById('aiTrain').onclick=()=>{
- aiActive=false;
+ aiActive=false; aiPost({action:'hidetarget'});
  aiPost({action:'train'}).then(x=>{document.getElementById('aiHint').textContent=x.ok?'已开始训练（轮数按手机设置）…':('训练失败：'+x.t);});
 };
 document.getElementById('aiInfer').onclick=()=>{
@@ -855,8 +856,8 @@ addEventListener('keydown',e=>{
   const t=AI_TARGETS[aiIdx];
   aiPost({action:'sample',x:t[0],y:t[1]}).then(()=>{
    aiRep++;if(aiRep>=2){aiRep=0;aiIdx++;}
-   if(aiIdx>=AI_TARGETS.length){aiActive=false;document.getElementById('aiHint').textContent='采集完成！点「训练」开始手机端 Metal 训练';}
-   else aiPrompt();
+   if(aiIdx>=AI_TARGETS.length){aiActive=false;document.getElementById('aiHint').textContent='采集完成！点「训练」开始手机端 Metal 训练';aiPost({action:'hidetarget'});}
+   else {aiPrompt();aiPost({action:'target',x:AI_TARGETS[aiIdx][0],y:AI_TARGETS[aiIdx][1]});}
   });
  }
 });
@@ -1202,6 +1203,15 @@ def make_viewer_handler(args):
                     if addr is None:
                         raise ValueError("手机还没连上")
                     msg = {"t": int(time.time() * 1000), "cmd": ""}
+                    if act == "target":
+                        tx = float(req.get("x", 0.5)); ty = float(req.get("y", 0.5))
+                        pattern_control(True, target=(tx, ty))
+                        self._send(200, "text/plain", "ok")
+                        return
+                    if act == "hidetarget":
+                        pattern_control(False)
+                        self._send(200, "text/plain", "ok")
+                        return
                     if act == "start":
                         msg["cmd"] = "aistart"
                     elif act == "sample":
@@ -1216,6 +1226,7 @@ def make_viewer_handler(args):
                     else:
                         raise ValueError("unknown action")
                     UDP_SOCK["sock"].sendto(json.dumps(msg).encode(), addr)
+                    print(f"→ 已向手机 {addr[0]} 发送 AI 指令: {msg.get('cmd')}", flush=True)
                     self._send(200, "text/plain", "ok")
                 except Exception as exc:
                     self._send(400, "text/plain", str(exc).encode())
@@ -1423,7 +1434,7 @@ def handle_cloud_chunk(msg):
 
 PATTERN_STOP = threading.Event()
 # corner: -1 = 全屏纯白（旧模式）；0..3 = 屏幕四角白块（左上/右上/左下/右下），引导用户用手点电脑屏幕
-PATTERN_STATE = {"on": False, "corner": -1}
+PATTERN_STATE = {"on": False, "corner": -1, "target": None}
 
 
 def _show_pattern_win32(stop_event):
@@ -1475,7 +1486,23 @@ def _show_pattern_win32(stop_event):
             brush = gdi32.CreateSolidBrush(0x00FFFFFF)
             r = RECT(0, 0, W, H)
             user32.FillRect(hdc, ctypes.byref(r), brush)
-            corner = PATTERN_STATE.get("corner", -1)
+            tgt = PATTERN_STATE.get("target")
+            if tgt is not None:
+                dark = gdi32.CreateSolidBrush(0x00000000)
+                user32.FillRect(hdc, ctypes.byref(r), dark)
+                gdi32.DeleteObject(dark)
+                tx = int(tgt[0] * W); ty = int(tgt[1] * H)
+                rad = int(min(W, H) * 0.045)
+                rr = RECT(tx - rad, ty - rad, tx + rad, ty + rad)
+                user32.FillRect(hdc, ctypes.byref(rr), brush)
+                inner = gdi32.CreateSolidBrush(0x00000000)
+                rad2 = max(4, rad // 4)
+                rr2 = RECT(tx - rad2, ty - rad2, tx + rad2, ty + rad2)
+                user32.FillRect(hdc, ctypes.byref(rr2), inner)
+                gdi32.DeleteObject(inner)
+                corner = -2
+            else:
+                corner = PATTERN_STATE.get("corner", -1)
             if corner >= 0:
                 # 黑底 + 目标角大白块
                 dark = gdi32.CreateSolidBrush(0x00000000)
@@ -1529,7 +1556,7 @@ def _show_pattern_win32(stop_event):
     user32.SetForegroundWindow(hwnd)
     print("标定画面已全屏显示（纯白）：手机点「联合标定」自动识别屏幕，完成后自动关闭", flush=True)
     msg = MSG()
-    last_corner = PATTERN_STATE.get("corner", -1)
+    last_sig = None
     while not stop_event.is_set():
         while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1) > 0:
             if msg.message == 0x0012:  # WM_QUIT
@@ -1537,9 +1564,9 @@ def _show_pattern_win32(stop_event):
                 break
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
-        cur = PATTERN_STATE.get("corner", -1)
-        if cur != last_corner:
-            last_corner = cur
+        sig = (PATTERN_STATE.get("corner", -1), PATTERN_STATE.get("target"))
+        if sig != last_sig:
+            last_sig = sig
             user32.InvalidateRect(hwnd, None, True)
         time.sleep(0.01)
     try:
@@ -1557,7 +1584,7 @@ def _show_pattern_tk(stop_event):
     canvas = tk.Canvas(root, bg="black", highlightthickness=0)
     canvas.pack(fill="both", expand=True)
     root.bind("<Escape>", lambda e: stop_event.set())
-    last_corner = [None]
+    last_sig = [None]
 
     def watch():
         if stop_event.is_set():
@@ -1567,22 +1594,30 @@ def _show_pattern_tk(stop_event):
                 pass
             return
         corner = PATTERN_STATE.get("corner", -1)
-        if corner != last_corner[0]:
-            last_corner[0] = corner
+        tgt = PATTERN_STATE.get("target")
+        sig = (corner, tgt)
+        if sig != last_sig[0]:
+            last_sig[0] = sig
             w = root.winfo_screenwidth()
             h = root.winfo_screenheight()
             canvas.delete("all")
-            if corner < 0:
-                canvas.configure(bg="white")
-                canvas.create_rectangle(0, 0, w, h, fill="white", outline="white")
-            else:
-                canvas.configure(bg="black")
-                canvas.create_rectangle(0, 0, w, h, fill="black", outline="black")
+            canvas.configure(bg="black")
+            canvas.create_rectangle(0, 0, w, h, fill="black", outline="black")
+            if tgt is not None:
+                tx = int(tgt[0] * w); ty = int(tgt[1] * h)
+                rad = int(min(w, h) * 0.045)
+                canvas.create_oval(tx - rad, ty - rad, tx + rad, ty + rad, fill="white", outline="white")
+                rad2 = max(4, rad // 4)
+                canvas.create_oval(tx - rad2, ty - rad2, tx + rad2, ty + rad2, fill="black", outline="black")
+            elif corner >= 0:
                 m = int(min(w, h) * 0.05)
                 sq = int(min(w, h) * 0.10)
                 x0 = m if corner in (0, 2) else w - m - sq
                 y0 = m if corner in (0, 1) else h - m - sq
                 canvas.create_rectangle(x0, y0, x0 + sq, y0 + sq, fill="white", outline="white")
+            else:
+                canvas.configure(bg="white")
+                canvas.create_rectangle(0, 0, w, h, fill="white", outline="white")
         root.after(30, watch)
 
     watch()
@@ -1599,8 +1634,8 @@ def show_pattern(stop_event=None):
         _show_pattern_tk(ev)
 
 
-def pattern_control(on, corner=-1):
-    """在主流程里按手机指令开关标定画面。corner>=0 显示对应角的白块（黑底）。"""
+def pattern_control(on, corner=-1, target=None):
+    """开关标定画面。corner>=0 显示角白块；target=(nx,ny) 在屏幕该位置显示大圆点（AI 采集目标）。"""
     global _pattern_thread
     try:
         _pattern_thread
@@ -1608,6 +1643,7 @@ def pattern_control(on, corner=-1):
         _pattern_thread = None
     PATTERN_STATE["on"] = bool(on)
     PATTERN_STATE["corner"] = corner if on else -1
+    PATTERN_STATE["target"] = target if on else None
     if on:
         if _pattern_thread is not None and _pattern_thread.is_alive():
             return True
