@@ -547,7 +547,7 @@ button:disabled{background:#555} input[type=range]{width:150px;vertical-align:mi
 <b>点云 + 贴图选屏幕</b><br>
 1. 拖动旋转 · 滚轮缩放 · <b>WASD 移动摄像机</b><br>
 2. 依次点屏幕点云上的 <span style="color:#ff0">3 个点</span> 确定屏幕平面<br>
-3. 出现长方形后：拖内部移动，<b>Shift+拖动 / Q E 前后移动选区</b>，拖黄色角缩放（比例锁定电脑屏幕）<br>
+3. 出现长方形后：拖内部移动，<b>Shift+拖动 / Q E 前后移动</b>，<b>Z X 旋转</b>，拖黄色角缩放（比例锁定电脑屏幕）<br>
 <div class="row">起点 <input id="enter" type="range" min="0" max="50" step="1" value="5"><span id="enterv">5</span> mm
 厚度 <input id="zone" type="range" min="2" max="200" step="1" value="20"><span id="zonev">20</span> mm</div>
 <div class="row"><button id="reset">重选平面</button><button id="ok" disabled>确认屏幕（厚度=检测厚度）</button><button id="mirror">画面镜像：开</button></div>
@@ -582,8 +582,8 @@ function invRot(v){const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp
  const x=cy*x1-sy*z1, z=sy*x1+cy*z1;
  return [x,y,z];}
 const keys={};
-addEventListener('keydown',e=>{const k=e.key.toLowerCase();if('wasdq e'.replace(' ','').includes(k)){keys[k]=true;e.preventDefault();}});
-addEventListener('keyup',e=>{const k=e.key.toLowerCase();if('wasdq e'.replace(' ','').includes(k)){keys[k]=false;}});
+addEventListener('keydown',e=>{const k=e.key.toLowerCase();if('wasdqezx'.includes(k)){keys[k]=true;e.preventDefault();}});
+addEventListener('keyup',e=>{const k=e.key.toLowerCase();if('wasdqezx'.includes(k)){keys[k]=false;}});
 function moveCamera(){
  const step=Math.max(0.004,dist*0.018);
  if(keys['w']){const d=invRot([0,0,step]);center=[center[0]+d[0],center[1]+d[1],center[2]+d[2]];}
@@ -596,6 +596,13 @@ function moveCamera(){
   if(keys['q']||keys['e']){
    const dir=(keys['q']?1:-1)*nstep;
    rect.C=V.add(rect.C,V.mul(N,dir));
+  }
+  if(keys['z']||keys['x']){
+   const a=(keys['z']?1:-1)*0.02;
+   const ca=Math.cos(a),sa=Math.sin(a);
+   const U=rect.U,Vv=rect.V;
+   rect.U=V.norm(V.add(V.mul(U,ca),V.mul(Vv,sa)));
+   rect.V=V.norm(V.add(V.mul(U,-sa),V.mul(Vv,ca)));
   }
  }
 }
