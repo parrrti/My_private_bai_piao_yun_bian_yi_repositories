@@ -886,14 +886,14 @@ def serve_loop(args, inj, sock):
             if msg.get("cmd") == "preview":
                 handle_preview_chunk(msg)
                 try:
-                    sock.sendto(("{\"ack\":%s}" % msg.get("t", 0)).encode(), addr)
+                    sock.sendto(("{\"ack\":%s,\"w\":%d,\"h\":%d}" % (msg.get("t", 0), args.width, args.height)).encode(), addr)
                 except Exception:
                     pass
                 continue
             if msg.get("cmd") == "cloud":
                 handle_cloud_chunk(msg)
                 try:
-                    sock.sendto(("{\"ack\":%s}" % msg.get("t", 0)).encode(), addr)
+                    sock.sendto(("{\"ack\":%s,\"w\":%d,\"h\":%d}" % (msg.get("t", 0), args.width, args.height)).encode(), addr)
                 except Exception:
                     pass
                 continue
@@ -911,6 +911,14 @@ def serve_loop(args, inj, sock):
                 try:
                     sock.sendto(("{\"ack\":%s,\"pattern\":%s,\"corner\":%d,\"w\":%d,\"h\":%d}" % (
                         msg.get("t", 0), "1" if on else "0", corner, args.width, args.height)).encode(), addr)
+                except Exception:
+                    pass
+                continue
+            if msg.get("hb"):
+                # 心跳包：只回 ACK，不能当成“抬起所有手指”
+                try:
+                    sock.sendto(("{\"ack\":%s,\"w\":%d,\"h\":%d}" % (
+                        msg.get("t", 0), args.width, args.height)).encode(), addr)
                 except Exception:
                     pass
                 continue
@@ -932,7 +940,7 @@ def serve_loop(args, inj, sock):
                     print("✓ 手指抬起", flush=True)
             prev_down_count = len(down_now)
             try:
-                sock.sendto(("{\"ack\":%s}" % msg.get("t", 0)).encode(), addr)
+                sock.sendto(("{\"ack\":%s,\"w\":%d,\"h\":%d}" % (msg.get("t", 0), args.width, args.height)).encode(), addr)
             except Exception:
                 pass
     except KeyboardInterrupt:

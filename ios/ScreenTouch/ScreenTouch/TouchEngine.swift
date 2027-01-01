@@ -241,7 +241,9 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
                     var cs: [simd_float3] = []
                     var failed = -1
                     for (i, a) in arr.enumerated() where a.count >= 2 {
-                        let nx = Float(a[0]), ny = Float(a[1])
+                        // 电脑看到的是顺时针转 90° 的画面，换回深度图原始横向坐标
+                        let nx = min(max(Float(a[1]), 0), 1)
+                        let ny = min(max(1 - Float(a[0]), 0), 1)
                         if let d = self.sampleFrontDepth(depthMap: depth, nx: nx, ny: ny) {
                             cs.append(self.frontUnproject(nx: nx, ny: ny, d: d))
                         } else {
@@ -282,10 +284,17 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
             if let t = obj["ack"] as? Double {
                 let now = Date().timeIntervalSince1970 * 1000
                 let rtt = max(0, now - t)
+                let sw = obj["w"] as? Int
+                let sh = obj["h"] as? Int
                 DispatchQueue.main.async {
                     self.connected = true
                     self.lastAckTime = Date()
                     self.linkInfo = String(format: "已连接 %@:%d - 延迟 %.1f ms", self.host, self.port, rtt)
+                    if let sw = sw, let sh = sh, sw >= 100, sh >= 100,
+                       self.screenW != sw || self.screenH != sh {
+                        self.screenW = sw
+                        self.screenH = sh
+                    }
                 }
             }
         }

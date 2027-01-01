@@ -72,14 +72,11 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         dout.setDelegate(self, callbackQueue: frontDepthQueue)
         if capSession.canAddOutput(dout) { capSession.addOutput(dout) }
 
+        // 不旋转视频/深度缓冲：保持传感器原始方向（两者完全对齐，内参矩阵才可直接用）
         if let conn = vout.connection(with: .video) {
-            if conn.isVideoOrientationSupported { conn.videoOrientation = .portrait }
-            if conn.isVideoMirroringSupported {
-                conn.isVideoMirrored = false
-            }
+            if conn.isVideoMirroringSupported { conn.isVideoMirrored = false }
         }
         if let dconn = dout.connection(with: .depthData) {
-            if dconn.isVideoOrientationSupported { dconn.videoOrientation = .portrait }
             if dconn.isVideoMirroringSupported { dconn.isVideoMirrored = false }
         }
 
@@ -132,6 +129,23 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
                                 connection: AVCaptureConnection) {
         let conv = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
         let buf = conv.depthDataMap
+        let dw = CVPixelBufferGetWidth(buf), dh = CVPixelBufferGetHeight(buf)
+        frontSize = CGSize(width: dw, height: dh)
+        if let calib = depthData.cameraCalibrationData {
+            let m = calib.intrinsicMatrix
+            let ref = calib.intrinsicMatrixReferenceDimensions
+            let sx = ref.width > 0 ? Float(dw) / Float(ref.width) : 1
+            let sy = ref.height > 0 ? Float(dh) / Float(ref.height) : 1
+            let bfx = m.columns.0.x * sx
+            let bfy = m.columns.1.y * sy
+            let bcx = m.columns.2.x * sx
+            let bcy = m.columns.2.y * sy
+            frontBaseFx = bfx
+            let z = Float(camZoom)
+            frontIntrinsics = (bfx * z, bfy * z, bcx, bcy)
+        } else if frontIntrinsics.cx == 0 {
+            frontSetupIntrinsics(width: dw, height: dh)
+        }
         frontDepthMap = buf
         updateDepthPreview(buf)
     }
@@ -165,7 +179,8 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
 
     /// 把相机画面缩到 240 宽 JPEG，分片 UDP 发给电脑，电脑网页上直接点四角
     func sendPreviewFrame(pixelBuffer: CVPixelBuffer) {
-        let ci = CIImage(cvPixelBuffer: pixelBuffer)
+        let ciBase = CIImage(cvPixelBuffer: pixelBuffer)
+        let ci = ciBase.oriented(.right)   // 原始横向画面顺时针转 90° 成竖屏
         let maxSide = max(ci.extent.width, ci.extent.height)
         guard maxSide > 1 else { return }
         let s = 240.0 / maxSide
