@@ -1,12 +1,13 @@
 import Foundation
 import Metal
 import CoreVideo
+import Vision
 import simd
 
-/// 手机本地小模型：2 层 MLP（22 特征：14 深度 + 8 RGB → 24 隐藏 → 3 输出：接触概率、屏幕 x、屏幕 y）
+/// 手机本地小模型：2 层 MLP（30 特征：14 深度 + 8 RGB + 8 手指识别 → 24 隐藏 → 3 输出：接触概率、屏幕 x、屏幕 y）
 /// 训练用 Metal compute shader 在 iPhone GPU 上做 SGD；推理在 CPU 上用同一份权重。
 final class LocalAIModel {
-    static let F = 22
+    static let F = 30
     static let H = 24
     static let O = 3
 
@@ -190,7 +191,7 @@ final class LocalAIModel {
     static let metalSource = """
     #include <metal_stdlib>
     using namespace metal;
-    constant int F = 22;
+    constant int F = 30;
     constant int HID = 24;
     kernel void train_kernel(device const float* X [[buffer(0)]],
                              device const float* Y [[buffer(1)]],
@@ -259,7 +260,7 @@ final class LocalAIModel {
 extension TouchEngine {
     static let aiFeatureDim = LocalAIModel.F
 
-    /// 从当前深度图 + RGB 彩色图提取 22 维特征（用 PC 同步来的屏幕平面 + 镜像坐标）
+    /// 从当前深度图 + RGB 彩色图 + Vision 手指关键点提取 30 维特征（用 PC 同步来的屏幕平面 + 镜像坐标）
     func aiExtractFeatures(depthMap: CVPixelBuffer, colorMap: CVPixelBuffer? = nil) -> [Float] {
         var f = [Float](repeating: 0, count: LocalAIModel.F)
         f[5] = 0.5; f[6] = 0.5
@@ -413,7 +414,72 @@ extension TouchEngine {
                 }
             }
         }
+        // 手指关键点特征（Vision 手部关键点 → 深度采样 → 平面距离/坐标）
+        if aiTipHas && aiTipConf > 0.2 {
+            f[22] = 1
+            f[23] = aiTipNx
+            f[24] = aiTipNy
+            f[29] = aiTipConf
+            if let d = sampleFrontDepth(depthMap: depthMap, nx: aiTipNx, ny: aiTipNy) {
+                f[25] = min(max(d / 3.0, 0), 1)
+                let raw = frontUnproject(nx: aiTipNx, ny: aiTipNy, d: d)
+                let w = simd_float3(-raw.x, raw.y, raw.z)
+                let rel = w - pl.o
+                let sd = simd_dot(rel, pl.n) * pl.camSide
+                f[26] = min(max(sd / 0.02, -4), 4)
+                let a = simd_dot(rel, pl.u) / pl.uu
+                let b = simd_dot(rel, pl.v) / pl.vv
+                f[27] = pl.flipX ? 1 - min(max(a, 0), 1) : min(max(a, 0), 1)
+                f[28] = pl.flipY ? 1 - min(max(b, 0), 1) : min(max(b, 0), 1)
+            }
+        }
         return f
+    }
+
+    /// 运行 Vision 手部关键点，记录食指指尖（失败则取置信度最高的指尖）
+    func updateAITip(pixelBuffer: CVPixelBuffer) {
+        if aiTipBusy { return }
+        aiTipBusy = true
+        let buf = pixelBuffer
+        visionQueue.async { [weak self] in
+            defer { self?.aiTipBusy = false }
+            let req = VNDetectHumanHandPoseRequest()
+            req.maximumHandCount = 1
+            let handler = VNImageRequestHandler(cvPixelBuffer: buf, orientation: .up, options: [:])
+            do { try handler.perform([req]) } catch {
+                DispatchQueue.main.async { self?.aiTipHas = false }
+                return
+            }
+            guard let obs = req.results?.first,
+                  let pts = try? obs.recognizedPoints(.all) else {
+                DispatchQueue.main.async { self?.aiTipHas = false }
+                return
+            }
+            let tips: [VNHumanHandPoseObservation.JointName] = [.indexTip, .thumbTip, .middleTip, .ringTip, .littleTip]
+            var best: (x: Float, y: Float, conf: Float)? = nil
+            if let p = pts[.indexTip], Float(p.confidence) > 0.2 {
+                best = (Float(p.location.x), 1 - Float(p.location.y), Float(p.confidence))
+            } else {
+                for t in tips {
+                    if let p = pts[t], Float(p.confidence) > 0.2 {
+                        let c = Float(p.confidence)
+                        if best == nil || c > (best?.conf ?? 0) {
+                            best = (Float(p.location.x), 1 - Float(p.location.y), c)
+                        }
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                if let b = best {
+                    self?.aiTipHas = true
+                    self?.aiTipNx = b.x
+                    self?.aiTipNy = b.y
+                    self?.aiTipConf = b.conf
+                } else {
+                    self?.aiTipHas = false
+                }
+            }
+        }
     }
 
     func handleAIMessage(_ obj: [String: Any]) {

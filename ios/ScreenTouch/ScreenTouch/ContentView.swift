@@ -351,7 +351,7 @@ struct SettingsView: View {
                     Text(engine.aiStatus)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                    Text("训练在 iPhone 的 Metal GPU 上做，推理也在 iPhone 本地；电脑网页点「开始采集」后，把手指放到屏幕目标位置再按电脑空格确认，采集完点「训练」。模型输入为 14 维深度特征 + 8 维 RGB 颜色特征（共 22 维），先只做单指点击。")
+                    Text("训练在 iPhone 的 Metal GPU 上做，推理也在 iPhone 本地；电脑网页点「开始采集」后，把手指放到屏幕目标位置再按电脑空格确认，采集完点「训练」。模型输入为 14 维深度 + 8 维 RGB + 8 维 Vision 手指关键点特征（共 30 维），先只做单指点击。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

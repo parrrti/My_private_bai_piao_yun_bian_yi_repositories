@@ -181,6 +181,10 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         }
         guard let depth = frontDepthMap else { return }
         aiColorBuffer = pixelBuffer
+        if (aiCollecting || (aiReady && aiInferOn)) && aiPlane != nil && now - aiLastTipRun >= 0.07 {
+            aiLastTipRun = now
+            updateAITip(pixelBuffer: pixelBuffer)
+        }
         // AI 推理模式：本地模型判断是否点击和位置，直接发触摸帧给电脑
         if aiReady && aiInferOn && aiPlane != nil {
             processAIInference(depthMap: depth, colorMap: pixelBuffer)
