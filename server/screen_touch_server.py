@@ -470,58 +470,41 @@ def print_banner(port, width, height):
 CLOUD_LOCK = threading.Lock()
 CLOUD = {"pts": []}          # 最新点云 [[x,y,z,r,g,b], ...]
 CLOUD_CHUNKS = {}            # 帧 id -> {seq: bytes}
+PREVIEW = {"jpeg": b"", "w": 0, "h": 0, "ts": 0}
+PREVIEW_CHUNKS = {}
 PEER = {"addr": None}
-VIEWER_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><title>ScreenTouch 点云选屏幕</title>
+VIEWER_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><title>ScreenTouch 选屏幕四角</title>
 <style>body{margin:0;background:#111;color:#ddd;font:14px sans-serif;overflow:hidden}
-#c{display:block;width:100vw;height:100vh}
-#hud{position:fixed;left:12px;top:10px;background:#000a;padding:10px 14px;border-radius:8px;line-height:1.6}
+#wrap{position:relative;width:100vw;height:100vh;display:flex;align-items:center;justify-content:center}
+#img{max-width:100%;max-height:100%;display:block;background:#000}
+#ov{position:absolute;left:0;top:0;width:100vw;height:100vh;cursor:crosshair}
+#hud{position:fixed;left:12px;top:10px;background:#000a;padding:10px 14px;border-radius:8px;line-height:1.6;z-index:5}
 button{font-size:14px;padding:6px 14px;margin-right:8px;border-radius:6px;border:0;background:#2a7;color:#fff;cursor:pointer}
 button:disabled{background:#555} .corner{color:#ff0}</style></head><body>
-<canvas id="c"></canvas>
-<div id="hud"><b>点云选屏幕</b><br>拖动旋转 · 滚轮缩放 · 依次点击屏幕四角：<span class="corner">1左上 → 2右上 → 3左下 → 4右下</span><br>
-已选 <span id="n">0</span>/4 <button id="undo">撤销</button><button id="ok" disabled>确认屏幕四角</button><br><span id="st"></span></div>
+<div id="hud"><b>在画面里点屏幕四角</b><br>下面实时画面，依次点击电脑屏幕的：<span class="corner">1左上 → 2右上 → 3左下 → 4右下</span><br>
+已选 <span id="n">0</span>/4 <button id="undo">撤销</button><button id="ok" disabled>确认四角</button><br><span id="st">等手机前置画面…</span></div>
+<div id="wrap"><img id="img"><canvas id="ov"></canvas></div>
 <script>
-let pts=[],sel=[],yaw=0.6,pitch=-0.4,dist=0,center=[0,0,0];
-const cv=document.getElementById('c'),ctx=cv.getContext('2d');
-function resize(){cv.width=innerWidth*devicePixelRatio;cv.height=innerHeight*devicePixelRatio;ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);}
-addEventListener('resize',resize);resize();
-function fit(){if(!pts.length)return;let cx=0,cy=0,cz=0;for(const p of pts){cx+=p[0];cy+=p[1];cz+=p[2];}
- cx/=pts.length;cy/=pts.length;cz/=pts.length;center=[cx,cy,cz];let m=0;for(const p of pts){const d=Math.hypot(p[0]-cx,p[1]-cy,p[2]-cz);if(d>m)m=d;}dist=m*2.6+0.1;}
-function rot(p){let x=p[0]-center[0],y=p[1]-center[1],z=p[2]-center[2];
- const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
- let x1=cy*x+sy*z, z1=-sy*x+cy*z; let y1=cp*y-sp*z1, z2=sp*y+cp*z1; return [x1,y1,z2];}
-function project(p){const r=rot(p);const f=Math.min(cv.width,cv.height)/devicePixelRatio*0.9;
- if(r[2]<=0.02)return null;return [innerWidth/2+f*r[0]/r[2]*0.5+0, innerHeight/2-f*r[1]/r[2]*0.5+0, r[2]];}
-Wait;let W,H;
-function draw(){W=innerWidth;H=innerHeight;ctx.fillStyle='#111';ctx.fillRect(0,0,W,H);
- const f=Math.min(W,H)*0.9; const off=[];
- for(const p of pts){const r=rot(p);if(r[2]<=0.02)continue;const sc=dist/r[2];const sx=W/2+f*r[0]*sc/r[2]*0? 0:0;off.push(p);}
- // simple perspective
- ctx.clearRect(0,0,W,H);ctx.fillStyle='#111';ctx.fillRect(0,0,W,H);
- const zs=[];for(const p of pts){const r=rot(p);if(r[2]<=0.02)continue;const s=f/dist;zs.push([W/2+s*r[0],H/2-s*r[1],r[2],p[3]<<16|p[4]<<8|p[5]]);}
- zs.sort((a,b)=>b[2]-a[2]);
- for(const q of zs){ctx.fillStyle='#'+q[3].toString(16).padStart(6,'0');ctx.fillRect(q[0]-1.2,q[1]-1.2,2.4,2.4);}
- for(let i=0;i<sel.length;i++){const r=rot(sel[i]);if(r[2]<=0.02)continue;const s=f/dist;const x=W/2+s*r[0],y=H/2-s*r[1];
-  ctx.beginPath();ctx.arc(x,y,8,0,7);ctx.fillStyle='#ff0';ctx.fill();ctx.fillStyle='#000';ctx.font='bold 12px sans-serif';ctx.fillText(String(i+1),x-4,y+4);}
- let sx=50,sy=H-40;const axes=[[[1,0,0],'#f55','X'],[[0,1,0],'#5f5','Y'],[[0,0,1],'#55f','Z']];
- for(const [a,col,nm] of axes){ctx.strokeStyle=col;ctx.beginPath();ctx.moveTo(sx,sy);ctx.lineTo(sx+a[0]*35,sy+a[1]*35);ctx.stroke();ctx.fillStyle=col;ctx.fillText(nm,sx+a[0]*42,sy+a[1]*42);}
- requestAnimationFrame(draw);}
-function load(){fetch('/cloud').then(r=>r.json()).then(d=>{if(d.pts&&d.pts.length){pts=d.pts;if(!dist)fit();}}).catch(()=>{});}
-setInterval(load,1200);load();requestAnimationFrame(draw);
-let drag=false,lx=0,ly=0,moved=0;
-cv.onmousedown=e=>{drag=true;lx=e.clientX;ly=e.clientY;moved=0;};
-addEventListener('mouseup',()=>{drag=false;});
-cv.onmousemove=e=>{if(!drag)return;const dx=e.clientX-lx,dy=e.clientY-ly;lx=e.clientX;ly=e.clientY;moved+=Math.abs(dx)+Math.abs(dy);yaw+=dx*0.008;pitch=Math.max(-1.5,Math.min(1.5,pitch+dy*0.008));};
-cv.onwheel=e=>{e.preventDefault();dist*=e.deltaY>0?1.12:0.89;if(dist<0.1)dist=0.1;};
-cv.onclick=e=>{if(moved>6||!pts.length)return;const W=innerWidth,H=innerHeight,f=Math.min(W,H)*0.9,s=f/dist;
- let best=null,bd=30;
- for(const p of pts){const r=rot(p);if(r[2]<=0.02)continue;const x=W/2+s*r[0],y=H/2-s*r[1];const d=Math.hypot(x-e.clientX,y-e.clientY);if(d<bd){bd=d;best=p;}}
- if(best&&sel.length<4){sel.push([best[0],best[1],best[2]]);update();}
-};
+let sel=[],iw=240,ih=320;
+const img=document.getElementById('img'),ov=document.getElementById('ov'),ctx=ov.getContext('2d');
+function layout(){ov.width=innerWidth*devicePixelRatio;ov.height=innerHeight*devicePixelRatio;ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);draw();}
+addEventListener('resize',layout);layout();
+function imgRect(){const r=img.getBoundingClientRect();return r;}
+function draw(){ctx.clearRect(0,0,innerWidth,innerHeight);const r=imgRect();
+ for(let i=0;i<sel.length;i++){const x=r.left+sel[i][0]*r.width,y=r.top+sel[i][1]*r.height;
+  ctx.beginPath();ctx.arc(x,y,12,0,7);ctx.fillStyle='#ff0';ctx.fill();ctx.strokeStyle='#000';ctx.lineWidth=2;ctx.stroke();
+  ctx.fillStyle='#000';ctx.font='bold 14px sans-serif';ctx.fillText(String(i+1),x-4,y+5);}}
+ov.onclick=e=>{if(sel.length>=4)return;const r=imgRect();
+ const nx=(e.clientX-r.left)/r.width, ny=(e.clientY-r.top)/r.height;
+ if(nx<0||nx>1||ny<0||ny>1)return;
+ sel.push([+nx.toFixed(4),+ny.toFixed(4)]);update();draw();};
+document.getElementById('undo').onclick=()=>{sel.pop();update();draw();};
 function update(){document.getElementById('n').textContent=sel.length;document.getElementById('ok').disabled=sel.length!==4;}
-document.getElementById('undo').onclick=()=>{sel.pop();update();};
 document.getElementById('ok').onclick=()=>{if(sel.length!==4)return;document.getElementById('st').textContent='发送中…';
- fetch('/select',{method:'POST',body:JSON.stringify({corners:sel})}).then(r=>r.text()).then(t=>{document.getElementById('st').textContent='已发送给手机：'+t;}).catch(e=>{document.getElementById('st').textContent='失败 '+e;});};
+ fetch('/select',{method:'POST',body:JSON.stringify({pixels:sel})}).then(r=>r.text()).then(t=>{document.getElementById('st').textContent='已发给手机：'+t;}).catch(e=>{document.getElementById('st').textContent='失败 '+e;});};
+function refresh(){const im=new Image();im.onload=()=>{img.src=im.src;document.getElementById('st').textContent='实时画面 '+new Date().toLocaleTimeString();};im.onerror=()=>{};im.src='/preview.jpg?t='+Date.now();}
+setInterval(refresh,800);refresh();
+setInterval(draw,500);
 </script></body></html>"""
 
 
@@ -539,7 +522,11 @@ def make_viewer_handler(args):
             self.wfile.write(body)
 
         def do_GET(self):
-            if self.path.startswith("/cloud"):
+            if self.path.startswith("/preview.jpg"):
+                with CLOUD_LOCK:
+                    body = PREVIEW["jpeg"]
+                self._send(200, "image/jpeg", body)
+            elif self.path.startswith("/cloud"):
                 with CLOUD_LOCK:
                     body = json.dumps({"pts": CLOUD["pts"]}, separators=(",", ":")).encode()
                 self._send(200, "application/json", body)
@@ -555,20 +542,30 @@ def make_viewer_handler(args):
             n = int(self.headers.get("Content-Length", "0"))
             try:
                 req = json.loads(self.rfile.read(n).decode("utf-8"))
-                corners = req.get("corners", [])
-                if len(corners) != 4:
-                    raise ValueError("need 4 corners")
-                with CLOUD_LOCK:
-                    PEER_SAVE["corners"] = corners
                 addr = PEER.get("addr")
-                if addr is not None:
-                    msg = {"t": int(time.time() * 1000), "cmd": "screen", "corners": corners,
-                           "w": args.width, "h": args.height}
-                    UDP_SOCK["sock"].sendto(json.dumps(msg).encode(), addr)
-                    print("✓ 电脑已选定屏幕四角，已发给手机 " + addr[0], flush=True)
+                if "pixels" in req:
+                    pts = req.get("pixels", [])
+                    if len(pts) != 4:
+                        raise ValueError("need 4 points")
+                    if addr is not None:
+                        msg = {"t": int(time.time() * 1000), "cmd": "screenpts", "pts": pts,
+                               "w": args.width, "h": args.height}
+                        UDP_SOCK["sock"].sendto(json.dumps(msg).encode(), addr)
+                        print("✓ 电脑在画面里选定了屏幕四角，已发给手机 " + addr[0], flush=True)
+                    else:
+                        print("⚠ 电脑选了四角，但手机还没连上", flush=True)
+                        raise ValueError("手机还未连上")
+                    self._send(200, "text/plain", "ok")
                 else:
-                    print("⚠ 电脑选了屏幕四角，但手机还没连上（先让手机前置模式发点云）", flush=True)
-                self._send(200, "text/plain", "ok")
+                    corners = req.get("corners", [])
+                    if len(corners) != 4:
+                        raise ValueError("need 4 corners")
+                    if addr is not None:
+                        msg = {"t": int(time.time() * 1000), "cmd": "screen", "corners": corners,
+                               "w": args.width, "h": args.height}
+                        UDP_SOCK["sock"].sendto(json.dumps(msg).encode(), addr)
+                        print("✓ 电脑已选定屏幕四角(3D)，已发给手机 " + addr[0], flush=True)
+                    self._send(200, "text/plain", "ok")
             except Exception as exc:
                 self._send(400, "text/plain", str(exc).encode())
 
@@ -590,6 +587,34 @@ def start_viewer(args):
     ips = local_ips() or ["127.0.0.1"]
     print(f"✓ 电脑端选屏幕网页: http://{ips[0]}:{port}/ （浏览器打开，在点云上点四角后确认）", flush=True)
     print(f"  本机也可用: http://127.0.0.1:{port}/", flush=True)
+
+
+def handle_preview_chunk(msg):
+    """手机分片发来的相机预览 JPEG（实时画面，电脑上点四角用）。"""
+    try:
+        fid = msg.get("id")
+        seq = int(msg.get("seq", 0))
+        total = int(msg.get("total", 1))
+        raw = base64.b64decode(msg.get("data", ""))
+    except Exception:
+        return
+    buf = PREVIEW_CHUNKS.setdefault(fid, {"total": total, "parts": {}})
+    buf["parts"][seq] = raw
+    buf["total"] = total
+    if len(buf["parts"]) < total:
+        if len(PREVIEW_CHUNKS) > 4:
+            for k in list(PREVIEW_CHUNKS.keys()):
+                if k != fid:
+                    PREVIEW_CHUNKS.pop(k, None)
+        return
+    data = b"".join(buf["parts"].get(i, b"") for i in range(total))
+    PREVIEW_CHUNKS.pop(fid, None)
+    if data[:2] == b"\xff\xd8":
+        with CLOUD_LOCK:
+            PREVIEW["jpeg"] = data
+            PREVIEW["w"] = int(msg.get("vw", 0))
+            PREVIEW["h"] = int(msg.get("vh", 0))
+            PREVIEW["ts"] = time.time()
 
 
 def handle_cloud_chunk(msg):
@@ -858,6 +883,13 @@ def serve_loop(args, inj, sock):
                 print("bad packet:", exc, flush=True)
                 continue
             PEER["addr"] = addr
+            if msg.get("cmd") == "preview":
+                handle_preview_chunk(msg)
+                try:
+                    sock.sendto(("{\"ack\":%s}" % msg.get("t", 0)).encode(), addr)
+                except Exception:
+                    pass
+                continue
             if msg.get("cmd") == "cloud":
                 handle_cloud_chunk(msg)
                 try:

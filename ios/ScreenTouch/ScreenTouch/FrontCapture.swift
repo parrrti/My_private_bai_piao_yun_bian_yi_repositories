@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import Vision
 import CoreVideo
+import CoreImage
 import UIKit
 import SwiftUI
 import simd
@@ -109,7 +110,7 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.capSession.startRunning()
         }
-        status = "前置点云模式：手机固定对准屏幕，电脑浏览器打开 http://<电脑IP>:8766 点选屏幕四角"
+        status = "前置模式：手机对准屏幕，电脑浏览器打开 http://<电脑IP>:8766 在实时画面里点四角"
         if touchEnter < 0.002 || touchEnter > 0.05 { touchEnter = 0.005 }
         if touchExit < touchEnter { touchExit = touchEnter * 2 }
     }
@@ -150,10 +151,10 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
             return
         }
         guard let depth = frontDepthMap else { return }
-        // 持续给电脑发带颜色的点云（约每 1.2 秒一帧），电脑网页里点选屏幕四角
-        if now - lastCloudSent >= 1.2 {
-            lastCloudSent = now
-            sendPointCloud(pixelBuffer: pixelBuffer, depthMap: depth)
+        // 持续给电脑发实时画面（约每 0.45 秒一帧），电脑网页里在画面上点屏幕四角
+        if now - lastPreviewSent >= 0.45 {
+            lastPreviewSent = now
+            sendPreviewFrame(pixelBuffer: pixelBuffer)
         }
         guard calibrated, sendEnabled else { return }
         if frontProcessing { return }
@@ -162,7 +163,45 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         frontProcessing = false
     }
 
-    /// 采集彩色+深度点云，16 字节/点 (x,y,z Float32 + RGB UInt32)，分片 UDP 发给电脑
+    /// 把相机画面缩到 240 宽 JPEG，分片 UDP 发给电脑，电脑网页上直接点四角
+    func sendPreviewFrame(pixelBuffer: CVPixelBuffer) {
+        let ci = CIImage(cvPixelBuffer: pixelBuffer)
+        let maxSide = max(ci.extent.width, ci.extent.height)
+        guard maxSide > 1 else { return }
+        let s = 240.0 / maxSide
+        let small = ci.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        let ctx = CIContext(options: nil)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let jpeg = ctx.jpegRepresentation(of: small, colorSpace: cs,
+                                                options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.45]) else { return }
+        let fid = (previewFrameId + 1) % 100000
+        previewFrameId = fid
+        let chunkSize = 640
+        let total = (jpeg.count + chunkSize - 1) / chunkSize
+        let ts = Int(Date().timeIntervalSince1970 * 1000)
+        jpeg.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+            for i in 0..<total {
+                let start = i * chunkSize
+                let end = min(jpeg.count, start + chunkSize)
+                let part = Data(buf[start..<end])
+                let payload: [String: Any] = [
+                    "t": ts,
+                    "cmd": "preview",
+                    "id": fid,
+                    "seq": i,
+                    "total": total,
+                    "vw": Int(small.extent.width),
+                    "vh": Int(small.extent.height),
+                    "data": part.base64EncodedString()
+                ]
+                if let jd = try? JSONSerialization.data(withJSONObject: payload) {
+                    udp.send(jd, host: host, port: UInt16(port))
+                }
+            }
+        }
+    }
+
+    /// 采集彩色+深度点云，16 字节/点 (x,y,z Float32 + RGB UInt32)，分片 UDP 发给电脑，16 字节/点 (x,y,z Float32 + RGB UInt32)，分片 UDP 发给电脑
     func sendPointCloud(pixelBuffer: CVPixelBuffer, depthMap: CVPixelBuffer) {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         CVPixelBufferLockBaseAddress(depthMap, .readOnly)
@@ -378,13 +417,13 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
 
     // MARK: - 几何
 
-    private func frontSetupIntrinsics(width: Int, height: Int) {
+    func frontSetupIntrinsics(width: Int, height: Int) {
         let cx = Float(width) / 2, cy = Float(height) / 2
         frontIntrinsics = (frontIntrinsics.fx, frontIntrinsics.fy, cx, cy)
     }
 
     /// 归一化图像坐标（左上原点）→ 相机空间 3D（x 右，y 下，z 前）
-    private func frontUnproject(nx: Float, ny: Float, d: Float) -> simd_float3 {
+    func frontUnproject(nx: Float, ny: Float, d: Float) -> simd_float3 {
         let px = nx * Float(frontSize.width)
         let py = ny * Float(frontSize.height)
         let fx = frontIntrinsics.fx, fy = frontIntrinsics.fy
@@ -413,7 +452,7 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         return frontUnproject(nx: nx, ny: ny, d: d)
     }
 
-    private func sampleFrontDepth(depthMap: CVPixelBuffer, nx: Float, ny: Float) -> Float? {
+    func sampleFrontDepth(depthMap: CVPixelBuffer, nx: Float, ny: Float) -> Float? {
         CVPixelBufferLockBaseAddress(depthMap, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
         let w = CVPixelBufferGetWidth(depthMap)

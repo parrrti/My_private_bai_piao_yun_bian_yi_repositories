@@ -132,6 +132,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     @Published var frontCornerPrompt: String = ""
     var lastCloudSent: TimeInterval = 0
     var cloudFrameId = 0
+    var lastPreviewSent: TimeInterval = 0
+    var previewFrameId = 0
     @Published var frontZoneDepth: Float = 0.02 {
         didSet { if !initializing { UserDefaults.standard.set(frontZoneDepth, forKey: "frontZoneDepth") } }
     }
@@ -229,6 +231,37 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
         udp.onReceive = { [weak self] data in
             guard let self = self else { return }
             guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            if obj["cmd"] as? String == "screenpts",
+               let arr = obj["pts"] as? [[Double]], arr.count == 4 {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    guard let depth = self.frontDepthMap else { return }
+                    let dw = CVPixelBufferGetWidth(depth), dh = CVPixelBufferGetHeight(depth)
+                    if self.frontSize == .zero { self.frontSize = CGSize(width: dw, height: dh) }
+                    if self.frontIntrinsics.cx == 0 { self.frontSetupIntrinsics(width: dw, height: dh) }
+                    var cs: [simd_float3] = []
+                    var failed = -1
+                    for (i, a) in arr.enumerated() where a.count >= 2 {
+                        let nx = Float(a[0]), ny = Float(a[1])
+                        if let d = self.sampleFrontDepth(depthMap: depth, nx: nx, ny: ny) {
+                            cs.append(self.frontUnproject(nx: nx, ny: ny, d: d))
+                        } else {
+                            failed = i
+                            break
+                        }
+                    }
+                    DispatchQueue.main.async {
+                        if failed >= 0 || cs.count != 4 {
+                            self.status = "电脑选的第 \(failed + 1) 个角没测到深度，请换个位置再点一下"
+                            return
+                        }
+                        self.cornerWorld = cs
+                        self.adjustBase = cs
+                        self.finishCalibration()
+                        self.status = "电脑已选定屏幕四角，已锁定"
+                    }
+                }
+                return
+            }
             if obj["cmd"] as? String == "screen",
                let arr = obj["corners"] as? [[Double]], arr.count == 4 {
                 var cs: [simd_float3] = []

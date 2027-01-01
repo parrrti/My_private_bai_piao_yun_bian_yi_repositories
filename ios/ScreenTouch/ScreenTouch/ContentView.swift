@@ -310,7 +310,7 @@ struct SettingsView: View {
                     Toggle("高精度深度（平滑深度图）", isOn: $engine.highPrecision)
                         .disabled(engine.useFrontCamera)
                         .opacity(engine.useFrontCamera ? 0.4 : 1)
-                    Text("后置 = 广角+LiDAR。前置 = 手机放屏幕侧面固定，实时把彩色点云发给电脑；在电脑浏览器打开 http://<电脑IP>:8766 用鼠标点选屏幕四角，确认后自动同步回手机；之后屏幕前检测区域里出现物体就算触控。")
+                    Text("后置 = 广角+LiDAR。前置 = 手机对准屏幕固定，实时把相机画面发到电脑；电脑浏览器打开 http://<电脑IP>:8766 ，直接在画面上依次点屏幕四角（左上→右上→左下→右下）确认，手机会按深度自动算出四角 3D 位置锁定；之后屏幕前检测区域里出现物体就算触控。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
