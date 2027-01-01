@@ -180,15 +180,16 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
             return
         }
         guard let depth = frontDepthMap else { return }
+        aiColorBuffer = pixelBuffer
         // AI 推理模式：本地模型判断是否点击和位置，直接发触摸帧给电脑
         if aiReady && aiInferOn && aiPlane != nil {
-            processAIInference(depthMap: depth)
+            processAIInference(depthMap: depth, colorMap: pixelBuffer)
             return
         }
         // 采集模式：自动收集无手指负样本
         if aiCollecting && aiPlane != nil && now - aiLastNeg >= 0.4 {
             aiLastNeg = now
-            let feat = aiExtractFeatures(depthMap: depth)
+            let feat = aiExtractFeatures(depthMap: depth, colorMap: pixelBuffer)
             if feat[0] < 0.5 {
                 let posCount = aiXs.filter { ($0.first ?? 0) > 0.5 }.count
                 let negCount = aiXs.count - posCount

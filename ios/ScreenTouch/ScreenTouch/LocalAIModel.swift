@@ -3,10 +3,10 @@ import Metal
 import CoreVideo
 import simd
 
-/// 手机本地小模型：2 层 MLP（14 特征 → 24 隐藏 → 3 输出：接触概率、屏幕 x、屏幕 y）
+/// 手机本地小模型：2 层 MLP（22 特征：14 深度 + 8 RGB → 24 隐藏 → 3 输出：接触概率、屏幕 x、屏幕 y）
 /// 训练用 Metal compute shader 在 iPhone GPU 上做 SGD；推理在 CPU 上用同一份权重。
 final class LocalAIModel {
-    static let F = 14
+    static let F = 22
     static let H = 24
     static let O = 3
 
@@ -190,7 +190,7 @@ final class LocalAIModel {
     static let metalSource = """
     #include <metal_stdlib>
     using namespace metal;
-    constant int F = 14;
+    constant int F = 22;
     constant int HID = 24;
     kernel void train_kernel(device const float* X [[buffer(0)]],
                              device const float* Y [[buffer(1)]],
@@ -259,8 +259,8 @@ final class LocalAIModel {
 extension TouchEngine {
     static let aiFeatureDim = LocalAIModel.F
 
-    /// 从当前深度图提取 14 维特征（用 PC 同步来的屏幕平面 + 镜像坐标）
-    func aiExtractFeatures(depthMap: CVPixelBuffer) -> [Float] {
+    /// 从当前深度图 + RGB 彩色图提取 22 维特征（用 PC 同步来的屏幕平面 + 镜像坐标）
+    func aiExtractFeatures(depthMap: CVPixelBuffer, colorMap: CVPixelBuffer? = nil) -> [Float] {
         var f = [Float](repeating: 0, count: LocalAIModel.F)
         f[5] = 0.5; f[6] = 0.5
         guard let pl = aiPlane else { return f }
@@ -322,6 +322,7 @@ extension TouchEngine {
         guard !best.isEmpty else { return f }
         var sumSd: Float = 0, minSd: Float = 9, maxSd: Float = -9
         var sumA: Float = 0, sumB: Float = 0
+        var sumCnx: Float = 0, sumCny: Float = 0
         var minA: Float = 9, maxA: Float = -9, minB: Float = 9, maxB: Float = -9
         var sumD: Float = 0, sumD2: Float = 0
         for idx in best {
@@ -330,6 +331,7 @@ extension TouchEngine {
             let py = min(dh - 1, gy * step + step / 2)
             let nx = (Float(px) + 0.5) / Float(dw)
             let ny = (Float(py) + 0.5) / Float(dh)
+            sumCnx += nx; sumCny += ny
             let w = simd_float3(-frontUnproject(nx: nx, ny: ny, d: ds[idx]).x,
                                 frontUnproject(nx: nx, ny: ny, d: ds[idx]).y, ds[idx])
             let rel = w - pl.o
@@ -367,6 +369,50 @@ extension TouchEngine {
         f[11] = bw / max(bh, 0.001)
         f[12] = fx0
         f[13] = fy1
+        // RGB 颜色特征（深度团中心附近的彩色块均值/方差）
+        if let cm = colorMap {
+            let vw = CVPixelBufferGetWidth(cm), vh = CVPixelBufferGetHeight(cm)
+            if vw > 0 && vh > 0 {
+                CVPixelBufferLockBaseAddress(cm, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(cm, .readOnly) }
+                if let cbase = CVPixelBufferGetBaseAddress(cm) {
+                    let cbpr = CVPixelBufferGetBytesPerRow(cm)
+                    let cnx = sumCnx / cnt, cny = sumCny / cnt
+                    let cx = min(vw - 1, max(0, Int(cnx * Float(vw))))
+                    let cy = min(vh - 1, max(0, Int(cny * Float(vh))))
+                    let rad = 6
+                    var mr: Float = 0, mg: Float = 0, mb: Float = 0
+                    var sr: Float = 0, sg: Float = 0, sb: Float = 0
+                    var sl: Float = 0, sl2: Float = 0
+                    var n = 0
+                    for dy in -rad...rad {
+                        let yy = cy + dy
+                        if yy < 0 || yy >= vh { continue }
+                        let row = cbase.advanced(by: yy * cbpr)
+                        for dx in -rad...rad {
+                            let xx = cx + dx
+                            if xx < 0 || xx >= vw { continue }
+                            let px4 = row.advanced(by: xx * 4).assumingMemoryBound(to: UInt8.self)
+                            let b = Float(px4[0]) / 255, g = Float(px4[1]) / 255, r = Float(px4[2]) / 255
+                            mr += r; mg += g; mb += b
+                            sr += r * r; sg += g * g; sb += b * b
+                            let lum = 0.299 * r + 0.587 * g + 0.114 * b
+                            sl += lum; sl2 += lum * lum
+                            n += 1
+                        }
+                    }
+                    if n > 0 {
+                        let fn = Float(n)
+                        f[14] = mr / fn; f[15] = mg / fn; f[16] = mb / fn
+                        f[17] = sqrt(max(0, sr / fn - (mr / fn) * (mr / fn)))
+                        f[18] = sqrt(max(0, sg / fn - (mg / fn) * (mg / fn)))
+                        f[19] = sqrt(max(0, sb / fn - (mb / fn) * (mb / fn)))
+                        f[20] = sl / fn
+                        f[21] = sqrt(max(0, sl2 / fn - (sl / fn) * (sl / fn)))
+                    }
+                }
+            }
+        }
         return f
     }
 
@@ -408,7 +454,7 @@ extension TouchEngine {
             }
             let x = (obj["x"] as? NSNumber)?.floatValue ?? 0.5
             let y = (obj["y"] as? NSNumber)?.floatValue ?? 0.5
-            let feat = aiExtractFeatures(depthMap: depth)
+            let feat = aiExtractFeatures(depthMap: depth, colorMap: aiColorBuffer)
             aiXs.append(feat)
             aiYs.append([1, x, y])
             aiStatus = "已采集 \(aiXs.filter { ($0.first ?? 0) > 0.5 }.count) 个正样本"
@@ -463,8 +509,8 @@ extension TouchEngine {
     }
 
     /// 视频帧回调里跑推理：输出单击/按住坐标
-    func processAIInference(depthMap: CVPixelBuffer) {
-        let feat = aiExtractFeatures(depthMap: depthMap)
+    func processAIInference(depthMap: CVPixelBuffer, colorMap: CVPixelBuffer?) {
+        let feat = aiExtractFeatures(depthMap: depthMap, colorMap: colorMap)
         let r = aiModel.predict(feat)
         let p = r.p
         if !aiDown && p > 0.55 {

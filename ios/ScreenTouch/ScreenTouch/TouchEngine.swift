@@ -148,6 +148,7 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     var aiXs: [[Float]] = []
     var aiYs: [[Float]] = []
     var aiLastNeg: TimeInterval = 0
+    var aiColorBuffer: CVPixelBuffer?
     var aiDown = false
     var aiSX: Float = 0.5
     var aiSY: Float = 0.5
