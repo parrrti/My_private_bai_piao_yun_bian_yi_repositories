@@ -548,7 +548,7 @@ button:disabled{background:#555} input[type=range]{width:150px;vertical-align:mi
 <b>点云 + 贴图选屏幕</b><br>
 1. 拖动旋转 · 滚轮缩放 · <b>WASD 移动摄像机</b><br>
 2. 依次点屏幕点云上的 <span style="color:#ff0">3 个点</span> 确定屏幕平面<br>
-3. 出现长方形后：拖内部移动，<b>Shift+拖动 / Q E 前后移动</b>，<b>Z X 平面内旋转</b>，<b>方向键 ← → 水平旋转 / ↑ ↓ X轴俯仰</b>，拖黄色角缩放（比例锁定电脑屏幕）<br>
+3. 出现长方形后：拖内部移动，<b>Shift+拖动 / Q E 前后移动</b>，<b>Z X 平面内旋转</b>，<b>方向键 ← → 水平旋转 / ↑ ↓ X轴俯仰（按住 Ctrl 微调）</b>，拖黄色角缩放（比例锁定电脑屏幕）<br>
 <div class="row">起点 <input id="enter" type="range" min="0" max="50" step="1" value="5"><span id="enterv">5</span> mm
 厚度 <input id="zone" type="range" min="2" max="200" step="1" value="20"><span id="zonev">20</span> mm</div>
 <div class="row"><button id="reset">重选平面</button><button id="ok" disabled>确认屏幕（厚度=检测厚度）</button><button id="mirror">画面镜像：开</button></div>
@@ -583,8 +583,8 @@ function invRot(v){const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp
  const x=cy*x1-sy*z1, z=sy*x1+cy*z1;
  return [x,y,z];}
 const keys={};
-addEventListener('keydown',e=>{const k=e.key.toLowerCase();if('wasdqezx'.includes(k)||k.startsWith('arrow')){keys[k]=true;e.preventDefault();}});
-addEventListener('keyup',e=>{const k=e.key.toLowerCase();if('wasdqezx'.includes(k)||k.startsWith('arrow')){keys[k]=false;}});
+addEventListener('keydown',e=>{const k=e.key.toLowerCase();keys['control']=e.ctrlKey;if('wasdqezx'.includes(k)||k.startsWith('arrow')){keys[k]=true;e.preventDefault();}});
+addEventListener('keyup',e=>{const k=e.key.toLowerCase();keys['control']=e.ctrlKey;if('wasdqezx'.includes(k)||k.startsWith('arrow')){keys[k]=false;}});
 function moveCamera(){
  const step=Math.max(0.004,dist*0.018);
  if(keys['w']){const d=invRot([0,0,step]);center=[center[0]+d[0],center[1]+d[1],center[2]+d[2]];}
@@ -592,7 +592,7 @@ function moveCamera(){
  if(keys['a']){const d=invRot([-step,0,0]);center=[center[0]+d[0],center[1]+d[1],center[2]+d[2]];}
  if(keys['d']){const d=invRot([step,0,0]);center=[center[0]+d[0],center[1]+d[1],center[2]+d[2]];}
  if(rect){
-  const nstep=Math.max(0.005,rect.hw*0.02);
+  const nstep=Math.max(0.005,rect.hw*0.02)*(keys['control']?0.2:1);
   let N=rect.N; if(V.dot(N,V.mul(rect.C,-1))<0)N=V.mul(N,-1);
   if(keys['q']||keys['e']){
    const dir=(keys['q']?1:-1)*nstep;
@@ -600,7 +600,8 @@ function moveCamera(){
    center=[rect.C[0],rect.C[1],rect.C[2]];
   }
   if(keys['z']||keys['x']){
-   const a=(keys['z']?1:-1)*0.02;
+   const fine=keys['control']?0.18:1;
+   const a=(keys['z']?1:-1)*0.02*fine;
    const ca=Math.cos(a),sa=Math.sin(a);
    const U=rect.U,Vv=rect.V;
    rect.U=V.norm(V.add(V.mul(U,ca),V.mul(Vv,sa)));
@@ -610,12 +611,13 @@ function moveCamera(){
    const rotAxis=(v,axis,a)=>{const ca=Math.cos(a),sa=Math.sin(a);
     const k=V.norm(axis);
     return V.add(V.add(V.mul(v,ca),V.mul(V.cross(k,v),sa)),V.mul(k,V.dot(k,v)*(1-ca)));};
+   const fine=keys['control']?0.18:1;
    let a=0;
-   if(keys['arrowleft'])a+=0.025; if(keys['arrowright'])a-=0.025;
+   if(keys['arrowleft'])a+=0.025*fine; if(keys['arrowright'])a-=0.025*fine;
    if(a!==0){const ax=[0,1,0];
     rect.U=V.norm(rotAxis(rect.U,ax,a)); rect.V=V.norm(rotAxis(rect.V,ax,a)); rect.N=V.norm(V.cross(rect.U,rect.V));}
    let b=0;
-   if(keys['arrowup'])b+=0.025; if(keys['arrowdown'])b-=0.025;
+   if(keys['arrowup'])b+=0.025*fine; if(keys['arrowdown'])b-=0.025*fine;
    if(b!==0){const ax=[1,0,0];
     rect.U=V.norm(rotAxis(rect.U,ax,b)); rect.V=V.norm(rotAxis(rect.V,ax,b)); rect.N=V.norm(V.cross(rect.U,rect.V));}
   }
