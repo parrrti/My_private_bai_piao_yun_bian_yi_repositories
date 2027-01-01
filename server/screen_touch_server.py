@@ -546,7 +546,7 @@ button:disabled{background:#555} input[type=range]{width:150px;vertical-align:mi
 3. 出现长方形后：拖内部移动，拖黄色角缩放（比例锁定电脑屏幕）<br>
 <div class="row">起点 <input id="enter" type="range" min="0" max="50" step="1" value="5"><span id="enterv">5</span> mm
 厚度 <input id="zone" type="range" min="2" max="200" step="1" value="20"><span id="zonev">20</span> mm</div>
-<div class="row"><button id="reset">重选平面</button><button id="ok" disabled>确认屏幕（厚度=检测厚度）</button></div>
+<div class="row"><button id="reset">重选平面</button><button id="ok" disabled>确认屏幕（厚度=检测厚度）</button><button id="mirror">画面镜像：开</button></div>
 <div class="row" id="st">等手机发数据（前置模式）…</div>
 </div>
 <script>
@@ -595,7 +595,8 @@ function fitCloud(){if(!pts.length)return;let cx=0,cy=0,cz=0;for(const p of pts)
  dist=m*1.8+0.15;fitted=true;}
 function fitTexture(){if(!imgEl.complete||!imgEl.naturalWidth)return;texW=imgEl.naturalWidth;texH=imgEl.naturalHeight;
  texCv.width=texW;texCv.height=texH;texCtx.drawImage(imgEl,0,0);texReady=true;}
-function textureColor(u,v){if(!texReady)return null;const x=Math.max(0,Math.min(texW-1,Math.floor(u*texW)));
+let mirrorTex=true;
+function textureColor(u,v){if(mirrorTex)u=1-u;if(!texReady)return null;const x=Math.max(0,Math.min(texW-1,Math.floor(u*texW)));
  const y=Math.max(0,Math.min(texH-1,Math.floor(v*texH)));const d=texCtx.getImageData(x,y,1,1).data;return [d[0],d[1],d[2]];}
 function refreshImg(){const im=new Image();im.onload=()=>{imgEl.src=im.src;};im.src='/preview.jpg?t='+Date.now();}
 function loadCloud(){fetch('/cloud').then(r=>r.json()).then(d=>{
@@ -707,6 +708,7 @@ function buildRect(){
  document.getElementById('ok').disabled=false;
  document.getElementById('st').textContent='长方形已生成：拖内部移动 / 拖黄角缩放 / 调厚度后确认';
 }
+document.getElementById('mirror').onclick=()=>{mirrorTex=!mirrorTex;document.getElementById('mirror').textContent='画面镜像：'+(mirrorTex?'开':'关');};
 document.getElementById('reset').onclick=()=>{rect=null;planePts=[];document.getElementById('ok').disabled=true;document.getElementById('st').textContent='重新点 3 个点确定屏幕平面';};
 document.getElementById('enter').oninput=e=>document.getElementById('enterv').textContent=e.target.value;
 document.getElementById('zone').oninput=e=>document.getElementById('zonev').textContent=e.target.value;
