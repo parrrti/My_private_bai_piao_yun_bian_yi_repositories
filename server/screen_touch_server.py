@@ -482,6 +482,7 @@ SCREEN = {"origin": None, "u": None, "v": None, "n": None, "uu": 1.0, "vv": 1.0,
 STATE = {"enter": 0.005, "zone": 0.02, "inj": None, "last_print": 0.0}
 TRACKS = {}
 NEXT_ID = [100]
+DENOISE = {"prev": None, "w": 0, "h": 0}
 
 
 def _cross(a, b):
@@ -889,7 +890,7 @@ def set_screen_from_corners(corners):
 
 
 def detect_loop():
-    """纯服务端处理：拿手机发来的深度网格做检测区域聚类，算出触点直接注入。"""
+    """纯服务端处理：深度降噪 → 检测区域聚类 → 去抖/平滑跟踪 → 直接注入。"""
     while True:
         time.sleep(1.0 / 30.0)
         try:
@@ -898,10 +899,29 @@ def detect_loop():
             if time.time() - DEPTH["ts"] > 0.5:
                 if TRACKS:
                     STATE["inj"].apply([])
+                    STATE["prev_n"] = 0
                     TRACKS.clear()
                 continue
-            arr = DEPTH["arr"]
+            raw = DEPTH["arr"]
             gw, gh = DEPTH["gw"], DEPTH["gh"]
+            # 1) 时间降噪：同位置深度 EMA（变化过大说明是不同物体，不混）
+            prev = DENOISE["prev"]
+            if prev is None or DENOISE["w"] != gw or DENOISE["h"] != gh:
+                prev = [0.0] * (gw * gh)
+                DENOISE["prev"] = prev
+                DENOISE["w"] = gw
+                DENOISE["h"] = gh
+            arr = [0.0] * (gw * gh)
+            for i in range(gw * gh):
+                d = raw[i]
+                pd = prev[i]
+                if d > 0.05:
+                    if pd > 0.05 and abs(d - pd) < 0.05:
+                        arr[i] = pd * 0.45 + d * 0.55
+                    else:
+                        arr[i] = d
+                prev[i] = arr[i]
+
             O, U, V, N = SCREEN["origin"], SCREEN["u"], SCREEN["v"], SCREEN["n"]
             uu, vv, camSide = SCREEN["uu"], SCREEN["vv"], SCREEN["camSide"]
             enter, zone = STATE["enter"], STATE["zone"]
@@ -926,10 +946,27 @@ def detect_loop():
                     b = _dot(rel, V) / vv
                     if -0.02 <= a <= 1.02 and -0.02 <= b <= 1.02:
                         mask[base + gx] = True
+            # 2) 空间降噪：3x3 多数滤波（去孤立噪点，保留成片物体）
+            mask2 = [False] * (gw * gh)
+            for gy in range(gh):
+                base = gy * gw
+                for gx in range(gw):
+                    c = 0
+                    for dy in (-1, 0, 1):
+                        yy = gy + dy
+                        if yy < 0 or yy >= gh:
+                            continue
+                        row = yy * gw
+                        for dx in (-1, 0, 1):
+                            xx = gx + dx
+                            if 0 <= xx < gw and mask[row + xx]:
+                                c += 1
+                    if c >= 3:
+                        mask2[base + gx] = True
             seen = bytearray(gw * gh)
             blobs = []
             for idx in range(gw * gh):
-                if not mask[idx] or seen[idx]:
+                if not mask2[idx] or seen[idx]:
                     continue
                 stack = [idx]
                 seen[idx] = 1
@@ -943,10 +980,10 @@ def detect_loop():
                         nx2, ny2 = cx + dx, cy + dy
                         if 0 <= nx2 < gw and 0 <= ny2 < gh:
                             ni = ny2 * gw + nx2
-                            if mask[ni] and not seen[ni]:
+                            if mask2[ni] and not seen[ni]:
                                 seen[ni] = 1
                                 stack.append(ni)
-                if not (1 <= len(pts) <= 500):
+                if not (2 <= len(pts) <= 500):
                     continue
                 sx = sy = sz = 0.0
                 sa = sb = 0.0
@@ -975,10 +1012,10 @@ def detect_loop():
                 a = min(max(a, 0.0), 1.0)
                 b = min(max(b, 0.0), 1.0)
                 blobs.append({"world": world, "x": a, "y": b, "area": len(pts)})
+            # 3) 跟踪：失配保留 0.12s（防抖不闪断），位置 EMA 平滑
             now = time.time()
             used = set()
-            new_tracks = []
-            emitted = []
+            new_tracks = {}
             for b in blobs:
                 best = None
                 bestd = 0.06
@@ -993,22 +1030,29 @@ def detect_loop():
                     tid = NEXT_ID[0]
                     NEXT_ID[0] += 1
                     tr = {"id": tid, "world": b["world"], "x": b["x"], "y": b["y"],
-                          "first": now, "last": now}
+                          "first": now, "last": now, "ok": True}
                 else:
                     used.add(best)
-                    tr = TRACKS[best]
-                    tr["world"] = tuple((tr["world"][k] * 0.5 + b["world"][k] * 0.5) for k in range(3))
-                    tr["x"] = b["x"]
-                    tr["y"] = b["y"]
-                    tr["last"] = now
-                new_tracks.append(tr)
-            nxt = {}
-            for tr in new_tracks:
-                nxt[tr["id"]] = tr
-                if now - tr["first"] >= 0.04 and now - tr["last"] < 0.08:
-                    emitted.append(tr)
+                    old = TRACKS[best]
+                    tr = {"id": best,
+                          "world": tuple(old["world"][k] * 0.5 + b["world"][k] * 0.5 for k in range(3)),
+                          "x": old["x"] * 0.5 + b["x"] * 0.5,
+                          "y": old["y"] * 0.5 + b["y"] * 0.5,
+                          "first": old["first"], "last": now, "ok": True}
+                new_tracks[tr["id"]] = tr
+            for tid, old in TRACKS.items():
+                if tid in new_tracks:
+                    continue
+                if now - old["last"] <= 0.12:
+                    tr = dict(old)
+                    tr["ok"] = False
+                    new_tracks[tid] = tr
             TRACKS.clear()
-            TRACKS.update(nxt)
+            TRACKS.update(new_tracks)
+            emitted = []
+            for tr in TRACKS.values():
+                if now - tr["first"] >= 0.05:
+                    emitted.append(tr)
             if len(emitted) > 4:
                 emitted = sorted(emitted, key=lambda t: t["x"])[:4]
             fingers = [{"id": t["id"], "x": t["x"], "y": t["y"], "down": True} for t in emitted]
