@@ -107,7 +107,7 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.capSession.startRunning()
         }
-        status = "前置模式：手机对准屏幕，电脑浏览器打开 http://<电脑IP>:8766 在实时画面里点四角"
+        status = "前置流模式：画面+深度已发电脑，电脑浏览器打开 http://<电脑IP>:8766 选屏幕"
         if touchEnter < 0.002 || touchEnter > 0.05 { touchEnter = 0.005 }
         if touchExit < touchEnter { touchExit = touchEnter * 2 }
     }
@@ -165,16 +165,72 @@ extension TouchEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDe
             return
         }
         guard let depth = frontDepthMap else { return }
-        // 持续给电脑发实时画面（约每 0.45 秒一帧），电脑网页里在画面上点屏幕四角
+        // 持续给电脑发实时画面（约每 0.45 秒一帧）+ 降采样深度网格（约每 0.25 秒一帧）
+        // 选屏幕、检测区域、触点计算全部在电脑端（Python 服务端）完成
         if now - lastPreviewSent >= 0.45 {
             lastPreviewSent = now
             sendPreviewFrame(pixelBuffer: pixelBuffer)
         }
-        guard calibrated, sendEnabled else { return }
-        if frontProcessing { return }
-        frontProcessing = true
-        processFrontDepthTouches(depthMap: depth)
-        frontProcessing = false
+        if now - lastDepthSent >= 0.25 {
+            lastDepthSent = now
+            sendDepthFrame(depthMap: depth)
+        }
+    }
+
+    /// 把深度图降采样成 60x45 网格（Float32，无效=0）连同内参发给电脑
+    func sendDepthFrame(depthMap: CVPixelBuffer) {
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+        let dw = CVPixelBufferGetWidth(depthMap)
+        let dh = CVPixelBufferGetHeight(depthMap)
+        guard let base = CVPixelBufferGetBaseAddress(depthMap), dw > 0 else { return }
+        let dbpr = CVPixelBufferGetBytesPerRow(depthMap)
+        let gw = 60, gh = 45
+        var raw = Data()
+        raw.reserveCapacity(gw * gh * 4)
+        for gy in 0..<gh {
+            let ny = (Float(gy) + 0.5) / Float(gh)
+            let py = min(dh - 1, max(0, Int(ny * Float(dh))))
+            for gx in 0..<gw {
+                let nx = (Float(gx) + 0.5) / Float(gw)
+                let px = min(dw - 1, max(0, Int(nx * Float(dw))))
+                let dp = base.advanced(by: py * dbpr + px * 4).assumingMemoryBound(to: Float32.self)
+                var v = dp.pointee
+                if !v.isFinite || v < 0.05 || v > 3.0 { v = 0 }
+                withUnsafeBytes(of: &v) { raw.append(contentsOf: $0) }
+            }
+        }
+        let fid = (depthFrameId + 1) % 100000
+        depthFrameId = fid
+        let chunkSize = 640
+        let total = (raw.count + chunkSize - 1) / chunkSize
+        let ts = Int(Date().timeIntervalSince1970 * 1000)
+        raw.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+            for i in 0..<total {
+                let start = i * chunkSize
+                let end = min(raw.count, start + chunkSize)
+                let part = Data(buf[start..<end])
+                let payload: [String: Any] = [
+                    "t": ts,
+                    "cmd": "depth",
+                    "id": fid,
+                    "seq": i,
+                    "total": total,
+                    "gw": gw, "gh": gh,
+                    "dw": dw, "dh": dh,
+                    "fx": frontIntrinsics.fx,
+                    "fy": frontIntrinsics.fy,
+                    "cx": frontIntrinsics.cx,
+                    "cy": frontIntrinsics.cy,
+                    "flipX": flipX,
+                    "flipY": flipY,
+                    "data": part.base64EncodedString()
+                ]
+                if let jd = try? JSONSerialization.data(withJSONObject: payload) {
+                    udp.send(jd, host: host, port: UInt16(port))
+                }
+            }
+        }
     }
 
     /// 把相机画面缩到 240 宽 JPEG，分片 UDP 发给电脑，电脑网页上直接点四角

@@ -134,6 +134,8 @@ final class TouchEngine: NSObject, ObservableObject, ARSessionDelegate {
     var cloudFrameId = 0
     var lastPreviewSent: TimeInterval = 0
     var previewFrameId = 0
+    var lastDepthSent: TimeInterval = 0
+    var depthFrameId = 0
     @Published var frontZoneDepth: Float = 0.02 {
         didSet { if !initializing { UserDefaults.standard.set(frontZoneDepth, forKey: "frontZoneDepth") } }
     }

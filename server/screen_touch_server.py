@@ -472,6 +472,64 @@ CLOUD = {"pts": []}          # 最新点云 [[x,y,z,r,g,b], ...]
 CLOUD_CHUNKS = {}            # 帧 id -> {seq: bytes}
 PREVIEW = {"jpeg": b"", "w": 0, "h": 0, "ts": 0}
 PREVIEW_CHUNKS = {}
+DEPTH = {"arr": None, "gw": 0, "gh": 0, "dw": 0, "dh": 0,
+         "fx": 0.0, "fy": 0.0, "cx": 0.0, "cy": 0.0, "ts": 0.0,
+         "flipX": True, "flipY": True}
+DEPTH_CHUNKS = {}
+SCREEN = {"origin": None, "u": None, "v": None, "n": None, "uu": 1.0, "vv": 1.0,
+          "camSide": 1.0, "zoom": 1.0, "selected": False}
+STATE = {"enter": 0.005, "zone": 0.02, "inj": None, "last_print": 0.0}
+TRACKS = {}
+NEXT_ID = [100]
+
+
+def _cross(a, b):
+    return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
+
+
+def _dot(a, b):
+    return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+
+
+def _sub(a, b):
+    return (a[0]-b[0], a[1]-b[1], a[2]-b[2])
+
+
+def _norm(a):
+    l = (a[0]*a[0]+a[1]*a[1]+a[2]*a[2]) ** 0.5
+    return (a[0]/l, a[1]/l, a[2]/l) if l > 1e-9 else (0.0, 0.0, 0.0)
+
+
+def depth_unproject(d, nx, ny):
+    W, H = DEPTH["dw"], DEPTH["dh"]
+    fx, fy, cx, cy = DEPTH["fx"], DEPTH["fy"], DEPTH["cx"], DEPTH["cy"]
+    if fx <= 1 or fy <= 1 or W <= 0:
+        return None
+    px = nx * W
+    py = ny * H
+    return ((px - cx) / fx * d, (py - cy) / fy * d, d)
+
+
+def depth_sample(nx, ny):
+    """在降采样深度网格上取 3x3 有效中位数，返回 (d, 是否有值)。"""
+    arr = DEPTH["arr"]
+    gw, gh = DEPTH["gw"], DEPTH["gh"]
+    if arr is None or gw <= 1:
+        return None
+    cx = min(gw - 1, max(0, int(nx * gw)))
+    cy = min(gh - 1, max(0, int(ny * gh)))
+    vals = []
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            x, y = cx + dx, cy + dy
+            if 0 <= x < gw and 0 <= y < gh:
+                v = arr[y * gw + x]
+                if v > 0.05:
+                    vals.append(v)
+    if not vals:
+        return None
+    vals.sort()
+    return vals[len(vals) // 2]
 PEER = {"addr": None}
 VIEWER_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><title>ScreenTouch 选屏幕四角</title>
 <style>body{margin:0;background:#111;color:#ddd;font:14px sans-serif;overflow:hidden}
@@ -506,6 +564,190 @@ function refresh(){const im=new Image();im.onload=()=>{img.src=im.src;document.g
 setInterval(refresh,800);refresh();
 setInterval(draw,500);
 </script></body></html>"""
+
+
+def set_screen_from_corners(corners):
+    """用选定的四角（TL,TR,BL,BR 的相机空间 3D 点）建立屏幕平面，并按电脑屏幕比例矫正。"""
+    p0, p1, p2, p3 = corners
+    # 强制长宽比 = 屏幕比例：保留中心与朝向，宽取两边平均并等比例缩放
+    ratio = max(0.1, float(UDP_SOCK.get("w", 1920)) / max(1.0, float(UDP_SOCK.get("h", 1080))))
+    u = _sub(p1, p0)
+    v = _sub(p2, p0)
+    w = (sum(x*x for x in u) ** 0.5 + sum(x*x for x in _sub(p3, p2)) ** 0.5) / 2
+    h = (sum(x*x for x in v) ** 0.5 + sum(x*x for x in _sub(p3, p1)) ** 0.5) / 2
+    if w < 0.02 or h < 0.02:
+        raise ValueError("四角太近，重新选")
+    # 中心
+    c = ((p0[0]+p1[0]+p2[0]+p3[0]) / 4, (p0[1]+p1[1]+p2[1]+p3[1]) / 4, (p0[2]+p1[2]+p2[2]+p3[2]) / 4)
+    eu = _norm(_sub(p1, p0))
+    n = _norm(_cross(_sub(p1, p0), _sub(p2, p0)))
+    ev = _norm(_cross(n, eu))
+    if _dot(ev, _sub(p2, p0)) < 0:
+        ev = (-ev[0], -ev[1], -ev[2])
+    # 取平均尺寸并适配比例
+    ww = w
+    hh = ww / ratio
+    half_u = ww / 2
+    half_v = hh / 2
+    tl = (c[0] - eu[0]*half_u - ev[0]*half_v, c[1] - eu[1]*half_u - ev[1]*half_v, c[2] - eu[2]*half_u - ev[2]*half_v)
+    tr = (c[0] + eu[0]*half_u - ev[0]*half_v, c[1] + eu[1]*half_u - ev[1]*half_v, c[2] + eu[2]*half_u - ev[2]*half_v)
+    bl = (c[0] - eu[0]*half_u + ev[0]*half_v, c[1] - eu[1]*half_u + ev[1]*half_v, c[2] - eu[2]*half_u + ev[2]*half_v)
+    br = (c[0] + eu[0]*half_u + ev[0]*half_v, c[1] + eu[1]*half_u + ev[1]*half_v, c[2] + eu[2]*half_u + ev[2]*half_v)
+    planeU = _sub(tr, tl)
+    planeV = _sub(bl, tl)
+    planeN = _norm(_cross(planeU, planeV))
+    # 相机在平面哪一侧
+    camSide = 1.0 if _dot((-tl[0], -tl[1], -tl[2]), planeN) >= 0 else -1.0
+    SCREEN.update({"origin": tl, "u": planeU, "v": planeV, "n": planeN,
+                   "uu": _dot(planeU, planeU), "vv": _dot(planeV, planeV),
+                   "camSide": camSide, "selected": True})
+    TRACKS.clear()
+    print("✓ 屏幕已锁定：平面法线 %.2f,%.2f,%.2f，屏幕 %.0f×%.0f cm" % (
+        planeN[0], planeN[1], planeN[2],
+        (sum(x*x for x in planeU) ** 0.5)*100, (sum(x*x for x in planeV) ** 0.5)*100), flush=True)
+
+
+def detect_loop():
+    """纯服务端处理：拿手机发来的深度网格做检测区域聚类，算出触点直接注入。"""
+    while True:
+        time.sleep(1.0 / 30.0)
+        try:
+            if not SCREEN["selected"] or DEPTH["arr"] is None or STATE["inj"] is None:
+                continue
+            if time.time() - DEPTH["ts"] > 0.5:
+                if TRACKS:
+                    STATE["inj"].apply([])
+                    TRACKS.clear()
+                continue
+            arr = DEPTH["arr"]
+            gw, gh = DEPTH["gw"], DEPTH["gh"]
+            O, U, V, N = SCREEN["origin"], SCREEN["u"], SCREEN["v"], SCREEN["n"]
+            uu, vv, camSide = SCREEN["uu"], SCREEN["vv"], SCREEN["camSide"]
+            enter, zone = STATE["enter"], STATE["zone"]
+            top = enter + zone
+            mask = [False] * (gw * gh)
+            for gy in range(gh):
+                ny = (gy + 0.5) / gh
+                base = gy * gw
+                for gx in range(gw):
+                    d = arr[base + gx]
+                    if d <= 0.05:
+                        continue
+                    nx = (gx + 0.5) / gw
+                    w = depth_unproject(d, nx, ny)
+                    if w is None:
+                        continue
+                    rel = _sub(w, O)
+                    sd = _dot(rel, N) * camSide
+                    if sd <= enter or sd >= top:
+                        continue
+                    a = _dot(rel, U) / uu
+                    b = _dot(rel, V) / vv
+                    if -0.02 <= a <= 1.02 and -0.02 <= b <= 1.02:
+                        mask[base + gx] = True
+            # 连通域
+            seen = bytearray(gw * gh)
+            blobs = []
+            for idx in range(gw * gh):
+                if not mask[idx] or seen[idx]:
+                    continue
+                stack = [idx]
+                seen[idx] = 1
+                pts = []
+                while stack:
+                    cur = stack.pop()
+                    cy = cur // gw
+                    cx = cur % gw
+                    pts.append((cx, cy))
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        nx2, ny2 = cx + dx, cy + dy
+                        if 0 <= nx2 < gw and 0 <= ny2 < gh:
+                            ni = ny2 * gw + nx2
+                            if mask[ni] and not seen[ni]:
+                                seen[ni] = 1
+                                stack.append(ni)
+                if not (1 <= len(pts) <= 500):
+                    continue
+                sx = sy = sz = 0.0
+                sa = sb = 0.0
+                nvalid = 0
+                for cx, cy in pts:
+                    d = arr[cy * gw + cx]
+                    nx = (cx + 0.5) / gw
+                    ny = (cy + 0.5) / gh
+                    w = depth_unproject(d, nx, ny)
+                    if w is None:
+                        continue
+                    sx += w[0]; sy += w[1]; sz += w[2]
+                    rel = _sub(w, O)
+                    sa += _dot(rel, U) / uu
+                    sb += _dot(rel, V) / vv
+                    nvalid += 1
+                if nvalid == 0:
+                    continue
+                world = (sx / nvalid, sy / nvalid, sz / nvalid)
+                a = sa / nvalid
+                b = sb / nvalid
+                if DEPTH.get("flipX", True):
+                    a = 1.0 - a
+                if DEPTH.get("flipY", True):
+                    b = 1.0 - b
+                a = min(max(a, 0.0), 1.0)
+                b = min(max(b, 0.0), 1.0)
+                blobs.append({"world": world, "x": a, "y": b, "area": len(pts)})
+            # 跟踪/去抖
+            now = time.time()
+            used = set()
+            new_tracks = []
+            emitted = []
+            for b in blobs:
+                best = None
+                bestd = 0.06
+                for tid, tr in TRACKS.items():
+                    if tid in used:
+                        continue
+                    dd = sum((tr["world"][k] - b["world"][k]) ** 2 for k in range(3)) ** 0.5
+                    if dd < bestd:
+                        bestd = dd
+                        best = tid
+                if best is None:
+                    tid = NEXT_ID[0]
+                    NEXT_ID[0] += 1
+                    tr = {"id": tid, "world": b["world"], "x": b["x"], "y": b["y"],
+                          "first": now, "last": now}
+                else:
+                    used.add(best)
+                    tr = TRACKS[best]
+                    tr["world"] = tuple((tr["world"][k] * 0.5 + b["world"][k] * 0.5) for k in range(3))
+                    tr["x"] = b["x"]
+                    tr["y"] = b["y"]
+                    tr["last"] = now
+                new_tracks.append(tr)
+            nxt = {}
+            for tr in new_tracks:
+                nxt[tr["id"]] = tr
+                if now - tr["first"] >= 0.04 and now - tr["last"] < 0.08:
+                    emitted.append(tr)
+            for tid in list(TRACKS.keys()):
+                if tid not in nxt:
+                    pass
+            TRACKS.clear()
+            TRACKS.update(nxt)
+            if len(emitted) > 4:
+                emitted = sorted(emitted, key=lambda t: t["x"])[:4]
+            fingers = [{"id": t["id"], "x": t["x"], "y": t["y"], "down": True} for t in emitted]
+            prev_n = STATE.get("prev_n", 0)
+            if len(fingers) != prev_n:
+                STATE["prev_n"] = len(fingers)
+                if fingers:
+                    print("✓ 触摸检测：%d 个物体在检测区域 %s" % (
+                        len(fingers),
+                        " ".join("(%.2f,%.2f)" % (f["x"], f["y"]) for f in fingers)), flush=True)
+                else:
+                    print("✓ 检测区域已清空（抬起）", flush=True)
+            STATE["inj"].apply(fingers)
+        except Exception as exc:
+            print("detect err:", exc, flush=True)
 
 
 def make_viewer_handler(args):
@@ -547,14 +789,24 @@ def make_viewer_handler(args):
                     pts = req.get("pixels", [])
                     if len(pts) != 4:
                         raise ValueError("need 4 points")
-                    if addr is not None:
-                        msg = {"t": int(time.time() * 1000), "cmd": "screenpts", "pts": pts,
-                               "w": args.width, "h": args.height}
-                        UDP_SOCK["sock"].sendto(json.dumps(msg).encode(), addr)
-                        print("✓ 电脑在画面里选定了屏幕四角，已发给手机 " + addr[0], flush=True)
-                    else:
-                        print("⚠ 电脑选了四角，但手机还没连上", flush=True)
-                        raise ValueError("手机还未连上")
+                    if DEPTH["arr"] is None:
+                        raise ValueError("还没收到手机的深度数据（等手机前置模式连上）")
+                    if time.time() - DEPTH["ts"] > 2.0:
+                        raise ValueError("手机深度数据停了，检查连接")
+                    corners = []
+                    for i, p in enumerate(pts):
+                        # 浏览器画面是顺时针转 90° 的，换回深度原始横向坐标
+                        nx = min(max(float(p[1]), 0.0), 1.0)
+                        ny = min(max(1.0 - float(p[0]), 0.0), 1.0)
+                        d = depth_sample(nx, ny)
+                        if d is None:
+                            raise ValueError(f"第{i+1}个角没测到深度，请点屏幕上清晰一点的位置")
+                        corners.append(depth_unproject(d, nx, ny))
+                    set_screen_from_corners(corners)
+                    print("✓ 电脑选定屏幕四角：宽 %.0f cm 高 %.0f cm" % (
+                        (math.hypot(*_sub(corners[1], corners[0])) * 100) if False else
+                        (sum(x*x for x in _sub(corners[1], corners[0])) ** 0.5 * 100),
+                        (sum(x*x for x in _sub(corners[2], corners[0])) ** 0.5 * 100)), flush=True)
                     self._send(200, "text/plain", "ok")
                 else:
                     corners = req.get("corners", [])
@@ -587,6 +839,45 @@ def start_viewer(args):
     ips = local_ips() or ["127.0.0.1"]
     print(f"✓ 电脑端选屏幕网页: http://{ips[0]}:{port}/ （浏览器打开，在点云上点四角后确认）", flush=True)
     print(f"  本机也可用: http://127.0.0.1:{port}/", flush=True)
+
+
+def handle_depth_chunk(msg):
+    """手机分片发来的深度网格（Float32 小端，无效=0）+ 内参。"""
+    try:
+        fid = msg.get("id")
+        seq = int(msg.get("seq", 0))
+        total = int(msg.get("total", 1))
+        raw = base64.b64decode(msg.get("data", ""))
+    except Exception:
+        return
+    buf = DEPTH_CHUNKS.setdefault(fid, {"total": total, "parts": {}})
+    buf["parts"][seq] = raw
+    buf["total"] = total
+    if len(buf["parts"]) < total:
+        if len(DEPTH_CHUNKS) > 4:
+            for k in list(DEPTH_CHUNKS.keys()):
+                if k != fid:
+                    DEPTH_CHUNKS.pop(k, None)
+        return
+    data = b"".join(buf["parts"].get(i, b"") for i in range(total))
+    DEPTH_CHUNKS.pop(fid, None)
+    try:
+        gw = int(msg.get("gw", 0)); gh = int(msg.get("gh", 0))
+        if gw * gh * 4 != len(data) or gw <= 0:
+            return
+        arr = list(struct.unpack("<" + "f" * (gw * gh), data))
+        with CLOUD_LOCK:
+            DEPTH.update({
+                "arr": arr, "gw": gw, "gh": gh,
+                "dw": int(msg.get("dw", gw)), "dh": int(msg.get("dh", gh)),
+                "fx": float(msg.get("fx", 0)), "fy": float(msg.get("fy", 0)),
+                "cx": float(msg.get("cx", 0)), "cy": float(msg.get("cy", 0)),
+                "ts": time.time(),
+                "flipX": bool(msg.get("flipX", True)),
+                "flipY": bool(msg.get("flipY", True)),
+            })
+    except Exception:
+        pass
 
 
 def handle_preview_chunk(msg):
@@ -883,6 +1174,13 @@ def serve_loop(args, inj, sock):
                 print("bad packet:", exc, flush=True)
                 continue
             PEER["addr"] = addr
+            if msg.get("cmd") == "depth":
+                handle_depth_chunk(msg)
+                try:
+                    sock.sendto(("{\"ack\":%s,\"w\":%d,\"h\":%d}" % (msg.get("t", 0), args.width, args.height)).encode(), addr)
+                except Exception:
+                    pass
+                continue
             if msg.get("cmd") == "preview":
                 handle_preview_chunk(msg)
                 try:
@@ -960,6 +1258,8 @@ def main():
     ap.add_argument("--no-pause", action="store_true", help="出错退出时不暂停")
     ap.add_argument("--mouse", action="store_true", help="兼容旧参数（现在默认就是鼠标注入）")
     ap.add_argument("--touch", action="store_true", help="Windows: 改用 InjectTouchInput 原生触摸注入（默认 SendInput 鼠标）")
+    ap.add_argument("--enter-mm", type=float, default=5.0, help="检测区域起点（离屏幕平面多少 mm 开始算触控）")
+    ap.add_argument("--zone-mm", type=float, default=20.0, help="检测区域厚度 mm（默认 20mm）")
     ap.add_argument("--viewer-port", type=int, default=8766, help="点云选屏幕网页端口（默认 8766）")
     ap.add_argument("--no-viewer", action="store_true", help="不启动点云选屏幕网页")
     ap.add_argument("--pattern", action="store_true", help="启动时全屏显示纯白标定画面（手机「联合标定」会自动开关，Esc 也可关）")
@@ -1000,6 +1300,12 @@ def main():
     sock.bind((args.host, args.port))
     sock.settimeout(1.0)
     UDP_SOCK["sock"] = sock
+    UDP_SOCK["w"] = args.width
+    UDP_SOCK["h"] = args.height
+    STATE["inj"] = inj
+    STATE["enter"] = max(0.0005, args.enter_mm / 1000.0)
+    STATE["zone"] = max(0.002, args.zone_mm / 1000.0)
+    threading.Thread(target=detect_loop, daemon=True).start()
     if not getattr(args, "no_viewer", False):
         start_viewer(args)
     print(f"listening on udp://{args.host}:{args.port} -> {args.width}x{args.height}", flush=True)
