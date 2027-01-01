@@ -541,7 +541,7 @@ button:disabled{background:#555} input[type=range]{width:150px;vertical-align:mi
 <canvas id="c"></canvas>
 <div id="hud">
 <b>点云 + 贴图选屏幕</b><br>
-1. 拖动旋转 · 滚轮缩放<br>
+1. 拖动旋转 · 滚轮缩放 · <b>WASD 移动摄像机</b><br>
 2. 依次点屏幕点云上的 <span style="color:#ff0">3 个点</span> 确定屏幕平面<br>
 3. 出现长方形后：拖内部移动，拖黄色角缩放（比例锁定电脑屏幕）<br>
 <div class="row">起点 <input id="enter" type="range" min="0" max="50" step="1" value="5"><span id="enterv">5</span> mm
@@ -572,6 +572,21 @@ function rot(p){const x=p[0]-center[0],y=p[1]-center[1],z=p[2]-center[2];
  const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
  const x1=cy*x+sy*z, z1=-sy*x+cy*z; const y1=cp*y-sp*z1, z2=sp*y+cp*z1;
  return [x1,y1,z2];}
+function invRot(v){const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
+ let x1=v[0],y1=v[1],z2=v[2];
+ const y=cp*y1+sp*z2, z1=-sp*y1+cp*z2;
+ const x=cy*x1-sy*z1, z=sy*x1+cy*z1;
+ return [x,y,z];}
+const keys={};
+addEventListener('keydown',e=>{const k=e.key.toLowerCase();if('wasd'.includes(k)){keys[k]=true;e.preventDefault();}});
+addEventListener('keyup',e=>{const k=e.key.toLowerCase();if('wasd'.includes(k)){keys[k]=false;}});
+function moveCamera(){
+ const step=Math.max(0.004,dist*0.018);
+ if(keys['w']){const d=invRot([0,0,step]);center=[center[0]+d[0],center[1]+d[1],center[2]+d[2]];}
+ if(keys['s']){const d=invRot([0,0,-step]);center=[center[0]+d[0],center[1]+d[1],center[2]+d[2]];}
+ if(keys['a']){const d=invRot([-step,0,0]);center=[center[0]+d[0],center[1]+d[1],center[2]+d[2]];}
+ if(keys['d']){const d=invRot([step,0,0]);center=[center[0]+d[0],center[1]+d[1],center[2]+d[2]];}
+}
 function project(p){const r=rot(p);const d=dist+r[2]; // 相机在 (0,0,-dist) 朝 +z
  if(d<=0.03)return null; const f=Math.min(innerWidth,innerHeight)*0.85;
  return [innerWidth/2+f*r[0]/d, innerHeight/2-f*r[1]/d, d];}
@@ -590,6 +605,7 @@ function loadCloud(){fetch('/cloud').then(r=>r.json()).then(d=>{
 setInterval(loadCloud,1000);setInterval(refreshImg,900);setInterval(fitTexture,600);refreshImg();loadCloud();
 
 function draw(){
+ moveCamera();
  const W=innerWidth,H=innerHeight;ctx.fillStyle='#111';ctx.fillRect(0,0,W,H);
  const f=Math.min(W,H)*0.85;
  // 点云（按贴图/深度着色）
